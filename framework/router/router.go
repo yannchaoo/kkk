@@ -1,0 +1,133 @@
+// Package router 实现消息路由层：按 service_id 寻址，本进程 channel 直投（零序列化），
+// 跨进程走 transport（spec §5.3）。
+package router
+
+import (
+	"errors"
+	"sync"
+
+	"github.com/kkk/gameserver/framework/discovery"
+	"github.com/kkk/gameserver/framework/envelope"
+	"github.com/kkk/gameserver/framework/log"
+	"github.com/kkk/gameserver/framework/service"
+	"github.com/kkk/gameserver/framework/transport"
+)
+
+// ErrInstanceGone 目标服务实例不在路由表（未 watch / 已下线）。
+var ErrInstanceGone = errors.New("instance gone")
+
+// Router 消息路由器，每个进程一个实例。
+type Router struct {
+	selfID   uint64
+	selfAddr string // 本进程 transport 监听地址
+
+	disc  discovery.Discovery
+	trans transport.Transport
+
+	mu    sync.RWMutex
+	local map[uint64]*service.Service // service_id -> 本进程服务
+
+	// replyHandler 由 RPC 层注入，Register 服务时转发给 Service。
+	replyHandler func(*service.Message)
+	// invokerBinder 由 RPC 层注入，Register 服务时按 service_id 绑定调用器。
+	invokerBinder func(uint64) service.Invoker
+}
+
+// New 创建路由器并绑定 transport 收包回调。
+func New(selfID uint64, selfAddr string, disc discovery.Discovery, trans transport.Transport) *Router {
+	r := &Router{
+		selfID:   selfID,
+		selfAddr: selfAddr,
+		disc:     disc,
+		trans:    trans,
+		local:    make(map[uint64]*service.Service),
+	}
+	trans.SetReceiver(r.onTransportMessage)
+	return r
+}
+
+// SelfID 返回本进程服务 ID（调用方自己的 service_id）。
+func (r *Router) SelfID() uint64 { return r.selfID }
+
+// SetReplyHandler 注入响应处理函数（由 RPC 层调用，注册服务时转发）。
+func (r *Router) SetReplyHandler(fn func(*service.Message)) { r.replyHandler = fn }
+
+// SetInvokerBinder 注入调用器绑定函数（由 RPC 层调用，注册服务时按 service_id 绑定）。
+func (r *Router) SetInvokerBinder(fn func(uint64) service.Invoker) { r.invokerBinder = fn }
+
+// Start 启动 transport 监听。
+func (r *Router) Start() error {
+	return r.trans.Serve(r.selfAddr)
+}
+
+// Register 注册本进程服务：登记本地表、注入响应发送、写发现表、启动 dispatch 协程。
+func (r *Router) Register(svc *service.Service, world int64) error {
+	r.mu.Lock()
+	r.local[svc.ID()] = svc
+	r.mu.Unlock()
+
+	// 响应信封统一经 router 投递回调用方。
+	svc.SetSendReply(r.deliverReply)
+	svc.SetReplyHandler(r.replyHandler)
+	if r.invokerBinder != nil {
+		svc.SetInvoker(r.invokerBinder(svc.ID()))
+	}
+
+	if err := r.disc.Register(discovery.Info{
+		ID:    svc.ID(),
+		Name:  svc.Name(),
+		Addr:  r.selfAddr,
+		World: world,
+		State: discovery.StateOnline,
+	}); err != nil {
+		return err
+	}
+	svc.Start()
+	return nil
+}
+
+// Deliver 按 DstID 投递 Envelope：本进程直投 mailbox，跨进程走 transport。
+func (r *Router) Deliver(env *envelope.Envelope) error {
+	r.mu.RLock()
+	svc, ok := r.local[env.DstID]
+	r.mu.RUnlock()
+	if ok {
+		return svc.Deliver(toMessage(env))
+	}
+
+	info, ok := r.disc.Get(env.DstID)
+	if !ok {
+		return ErrInstanceGone
+	}
+	return r.trans.Send(info.Addr, env)
+}
+
+// deliverReply 注入给 Service 的响应发送函数。
+func (r *Router) deliverReply(resp *envelope.Envelope) {
+	if err := r.Deliver(resp); err != nil {
+		log.Error.Printf("deliver reply to %d failed: %v", resp.DstID, err)
+	}
+}
+
+// onTransportMessage 收到跨进程 Envelope 时，投递到本进程对应服务。
+func (r *Router) onTransportMessage(env *envelope.Envelope) {
+	if err := r.Deliver(env); err != nil {
+		log.Error.Printf("deliver incoming msg to %d failed: %v", env.DstID, err)
+	}
+}
+
+// toMessage 把 Envelope 按 Kind 转成进程内 Message。
+func toMessage(env *envelope.Envelope) *service.Message {
+	var src service.Source
+	switch env.Kind {
+	case envelope.KindCall:
+		src = service.SourceCall
+	case envelope.KindReply:
+		src = service.SourceReply
+	case envelope.KindBroadcast:
+		src = service.SourceBroadcast
+	default:
+		src = service.SourceSend
+	}
+	return &service.Message{Env: env, Source: src}
+}

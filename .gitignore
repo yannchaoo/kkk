@@ -1,0 +1,9 @@
+/bin/
+/build/
+*.exe
+*.test
+*.out
+.gotest/
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,228 @@
+// Package service 实现 Actor 服务模型：每个 Service 一个 mailbox + 一个 dispatch 协程，
+// 业务 handler 串行执行，天然无锁；handler panic 逐消息隔离（spec §4.3）。
+package service
+
+import (
+	"errors"
+	"sync"
+
+	"github.com/kkk/gameserver/framework/envelope"
+	"github.com/kkk/gameserver/framework/log"
+)
+
+// DefaultMailboxSize 默认 mailbox 容量（spec：统一调大到 8096）。
+const DefaultMailboxSize = 8096
+
+// ErrMailboxFull mailbox 已满且按来源策略被拒绝/丢弃。
+var ErrMailboxFull = errors.New("mailbox full")
+
+// Service Actor 服务实例。
+type Service struct {
+	name        string
+	id          uint64
+	mailboxSize int
+	mailbox     chan *Message
+
+	handlers map[int32]Handler
+	modules  []Module
+
+	// sendReply 由 Router 注入：把响应信封投递回调用方（本进程/跨进程）。
+	sendReply func(*envelope.Envelope)
+	// replyHandler 由 RPC 层注入：处理 Call 的响应消息（按 Seq 配对 pending）。
+	replyHandler func(*Message)
+	// invoker 服务间调用抽象（由 rpc.Manager 实现），供业务 handler 发起跨服务调用。
+	invoker Invoker
+
+	mu      sync.Mutex
+	started bool
+	stopped bool
+	quit    chan struct{}
+	wg      sync.WaitGroup
+}
+
+// Option 服务配置项。
+type Option func(*Service)
+
+// WithMailboxSize 覆盖默认 mailbox 容量。
+func WithMailboxSize(n int) Option {
+	return func(s *Service) { s.mailboxSize = n }
+}
+
+// NewService 创建服务实例（尚未启动）。
+func NewService(name string, id uint64, opts ...Option) *Service {
+	s := &Service{
+		name:        name,
+		id:          id,
+		mailboxSize: DefaultMailboxSize,
+		handlers:    make(map[int32]Handler),
+		quit:        make(chan struct{}),
+	}
+	for _, o := range opts {
+		o(s)
+	}
+	s.mailbox = make(chan *Message, s.mailboxSize)
+	return s
+}
+
+// Name 返回服务名。
+func (s *Service) Name() string { return s.name }
+
+// ID 返回服务实例 ID（service_id）。
+func (s *Service) ID() uint64 { return s.id }
+
+// RegisterHandler 注册消息号对应的处理函数。
+func (s *Service) RegisterHandler(route int32, h Handler) {
+	s.handlers[route] = h
+}
+
+// AddModule 挂载业务模块并初始化。
+func (s *Service) AddModule(m Module) error {
+	s.modules = append(s.modules, m)
+	return m.OnInit(s)
+}
+
+// SetSendReply 注入响应发送函数（由 Router 调用）。
+func (s *Service) SetSendReply(fn func(*envelope.Envelope)) { s.sendReply = fn }
+
+// SetReplyHandler 注入响应处理函数（由 RPC 层调用）。
+func (s *Service) SetReplyHandler(fn func(*Message)) { s.replyHandler = fn }
+
+// SetInvoker 注入服务间调用器（由 RPC 层调用）。
+func (s *Service) SetInvoker(inv Invoker) { s.invoker = inv }
+
+// Start 启动 dispatch 协程，开始消费 mailbox。
+func (s *Service) Start() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started || s.stopped {
+		return
+	}
+	s.started = true
+	s.wg.Add(1)
+	go s.dispatchLoop()
+}
+
+// Stop 停止 dispatch 协程并逆序销毁模块。可安全重复调用。
+func (s *Service) Stop() {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	s.stopped = true
+	close(s.quit)
+	s.mu.Unlock()
+
+	s.wg.Wait()
+	for i := len(s.modules) - 1; i >= 0; i-- {
+		if err := s.modules[i].OnDestroy(); err != nil {
+			log.Error.Printf("service %s(%d) module destroy error: %v", s.name, s.id, err)
+		}
+	}
+}
+
+// Deliver 投递一条消息到 mailbox（非阻塞，满时按来源分级，spec §4.3）。
+func (s *Service) Deliver(msg *Message) error {
+	select {
+	case s.mailbox <- msg:
+		return nil
+	default:
+		// 满：进入背压分级。
+	}
+
+	switch msg.Source {
+	case SourceCallback, SourceReply:
+		// 不可丢：阻塞工作协程直到投递成功（回压 worker 池 / 响应丢失代价高）。
+		s.mailbox <- msg
+		return nil
+	case SourceCall:
+		// 立即回 ErrBusy，业务自行重试/降级。
+		if s.sendReply != nil {
+			s.sendReply(&envelope.Envelope{
+				Kind:      envelope.KindReply,
+				SrcID:     s.id,
+				DstID:     msg.Env.SrcID,
+				Route:     msg.Env.Route,
+				Seq:       msg.Env.Seq,
+				UID:       msg.Env.UID,
+				ReplyCode: envelope.CodeBusy,
+				TraceID:   msg.Env.TraceID,
+			})
+		}
+		return ErrMailboxFull
+	case SourceClient:
+		// 客户端上行：回错误码并断开（M1 由 gate 层负责断开）。
+		log.Warn.Printf("service %s(%d) mailbox full, drop client msg route=%d uid=%d", s.name, s.id, msg.Env.Route, msg.Env.UID)
+		return ErrMailboxFull
+	case SourceTimer:
+		log.Error.Printf("service %s(%d) mailbox full, drop timer msg route=%d", s.name, s.id, msg.Env.Route)
+		return ErrMailboxFull
+	case SourceSend, SourceBroadcast:
+		log.Warn.Printf("service %s(%d) mailbox full, drop msg route=%d src=%d", s.name, s.id, msg.Env.Route, msg.Source)
+		return ErrMailboxFull
+	default:
+		return ErrMailboxFull
+	}
+}
+
+func (s *Service) dispatchLoop() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.quit:
+			return
+		case msg := <-s.mailbox:
+			s.safeDispatch(msg)
+		}
+	}
+}
+
+// safeDispatch 逐消息 panic 隔离：handler panic 不影响服务，后续消息继续消费。
+func (s *Service) safeDispatch(msg *Message) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error.Printf("service %s(%d) handler panic: %v (route=%d trace=%d uid=%d)",
+				s.name, s.id, r, msg.Env.Route, msg.Env.TraceID, msg.Env.UID)
+			// Call 场景回 ErrInternal，避免调用方挂起直至超时。
+			if msg.Source == SourceCall && s.sendReply != nil {
+				s.sendReply(&envelope.Envelope{
+					Kind:      envelope.KindReply,
+					SrcID:     s.id,
+					DstID:     msg.Env.SrcID,
+					Route:     msg.Env.Route,
+					Seq:       msg.Env.Seq,
+					UID:       msg.Env.UID,
+					ReplyCode: envelope.CodeInternal,
+					TraceID:   msg.Env.TraceID,
+				})
+			}
+		}
+	}()
+
+	// 响应消息交给 RPC 层按 Seq 配对 pending。
+	if msg.Source == SourceReply {
+		if s.replyHandler != nil {
+			s.replyHandler(msg)
+		}
+		return
+	}
+
+	h, ok := s.handlers[msg.Env.Route]
+	if !ok {
+		log.Warn.Printf("service %s(%d) no handler for route=%d", s.name, s.id, msg.Env.Route)
+		if msg.Source == SourceCall && s.sendReply != nil {
+			s.sendReply(&envelope.Envelope{
+				Kind:      envelope.KindReply,
+				SrcID:     s.id,
+				DstID:     msg.Env.SrcID,
+				Route:     msg.Env.Route,
+				Seq:       msg.Env.Seq,
+				UID:       msg.Env.UID,
+				ReplyCode: envelope.CodeNotFound,
+				TraceID:   msg.Env.TraceID,
+			})
+		}
+		return
+	}
+	h(&Context{svc: s, msg: msg})
+}

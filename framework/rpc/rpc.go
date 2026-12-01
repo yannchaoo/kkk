@@ -1,0 +1,167 @@
+// Package rpc 提供业务侧服务间调用 API（异步回调，spec §5.2）。
+//
+// Manager 是进程级单例：响应消息按 Seq 配对 pending，回调在调用方 dispatch 协程执行；
+// 通过 ForService(srcID) 返回绑定发起方 service 的 Invoker（注入到各 Service），
+// 使 Call 的 SrcID 为具体服务实例而非进程（支持单进程多服务）。
+package rpc
+
+import (
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/kkk/gameserver/framework/envelope"
+	"github.com/kkk/gameserver/framework/log"
+	"github.com/kkk/gameserver/framework/router"
+	"github.com/kkk/gameserver/framework/service"
+)
+
+// Callback 异步调用回调：payload 为响应负载，code 为响应错误码。
+type Callback = func(payload []byte, code int32)
+
+// Manager 服务间调用管理器。
+type Manager struct {
+	router  *router.Router
+	selfID  uint64
+	seq     atomic.Int64
+	trace   atomic.Uint64
+	mu      sync.Mutex
+	pending map[int64]*pendingCall
+}
+
+type pendingCall struct {
+	cb    Callback
+	timer *time.Timer
+}
+
+// NewManager 创建调用管理器，并绑定 Router 的响应处理器与调用器工厂。
+func NewManager(r *router.Router) *Manager {
+	m := &Manager{
+		router:  r,
+		selfID:  r.SelfID(),
+		pending: make(map[int64]*pendingCall),
+	}
+	r.SetReplyHandler(m.OnReply)
+	r.SetInvokerBinder(m.ForService)
+	return m
+}
+
+// ForService 返回绑定发起方 service_id 的调用器（实现 service.Invoker）。
+func (m *Manager) ForService(srcID uint64) service.Invoker {
+	return &boundInvoker{m: m, srcID: srcID}
+}
+
+// boundInvoker 绑定具体发起方 service 的调用器。
+type boundInvoker struct {
+	m     *Manager
+	srcID uint64
+}
+
+func (b *boundInvoker) Call(dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration, cb Callback) error {
+	return b.m.call(b.srcID, dstID, route, uid, payload, timeout, cb)
+}
+
+func (b *boundInvoker) Send(dstID uint64, route int32, uid int64, payload []byte) error {
+	return b.m.send(b.srcID, dstID, route, uid, payload)
+}
+
+// Call 以进程代表 ID（selfID）发起调用，供非 handler 场景（如启动脚本）使用。
+func (m *Manager) Call(dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration, cb Callback) error {
+	return m.call(m.selfID, dstID, route, uid, payload, timeout, cb)
+}
+
+// Send 以进程代表 ID 单向发送。
+func (m *Manager) Send(dstID uint64, route int32, uid int64, payload []byte) error {
+	return m.send(m.selfID, dstID, route, uid, payload)
+}
+
+func (m *Manager) call(srcID uint64, dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration, cb Callback) error {
+	seq := m.seq.Add(1)
+	env := &envelope.Envelope{
+		Kind:    envelope.KindCall,
+		SrcID:   srcID,
+		DstID:   dstID,
+		Route:   route,
+		Seq:     seq,
+		UID:     uid,
+		Payload: payload,
+		TraceID: m.trace.Add(1),
+	}
+
+	pc := &pendingCall{cb: cb}
+	if timeout > 0 {
+		pc.timer = time.AfterFunc(timeout, func() { m.onTimeout(seq) })
+	}
+	m.mu.Lock()
+	m.pending[seq] = pc
+	m.mu.Unlock()
+
+	if err := m.router.Deliver(env); err != nil {
+		m.remove(seq)
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) send(srcID uint64, dstID uint64, route int32, uid int64, payload []byte) error {
+	env := &envelope.Envelope{
+		Kind:    envelope.KindSend,
+		SrcID:   srcID,
+		DstID:   dstID,
+		Route:   route,
+		UID:     uid,
+		Payload: payload,
+		TraceID: m.trace.Add(1),
+	}
+	return m.router.Deliver(env)
+}
+
+// OnReply 处理 Call 的响应消息（由 Router 注入为各 Service 的 replyHandler，
+// 在调用方 dispatch 协程内执行）。
+func (m *Manager) OnReply(msg *service.Message) {
+	seq := msg.Env.Seq
+	m.mu.Lock()
+	pc, ok := m.pending[seq]
+	if ok {
+		delete(m.pending, seq)
+	}
+	m.mu.Unlock()
+	if !ok {
+		log.Warn.Printf("rpc: reply seq=%d has no pending (timeout or duplicate)", seq)
+		return
+	}
+	if pc.timer != nil {
+		pc.timer.Stop()
+	}
+	if pc.cb != nil {
+		pc.cb(msg.Env.Payload, msg.Env.ReplyCode)
+	}
+}
+
+func (m *Manager) onTimeout(seq int64) {
+	m.mu.Lock()
+	pc, ok := m.pending[seq]
+	if ok {
+		delete(m.pending, seq)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return
+	}
+	log.Warn.Printf("rpc: call seq=%d timeout", seq)
+	if pc.cb != nil {
+		pc.cb(nil, envelope.CodeTimeout)
+	}
+}
+
+func (m *Manager) remove(seq int64) {
+	m.mu.Lock()
+	pc, ok := m.pending[seq]
+	if ok {
+		delete(m.pending, seq)
+		if pc.timer != nil {
+			pc.timer.Stop()
+		}
+	}
+	m.mu.Unlock()
+}
