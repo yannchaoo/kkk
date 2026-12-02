@@ -90,6 +90,9 @@ func (s *Service) SetReplyHandler(fn func(*Message)) { s.replyHandler = fn }
 // SetInvoker 注入服务间调用器（由 RPC 层调用）。
 func (s *Service) SetInvoker(inv Invoker) { s.invoker = inv }
 
+// Invoker 返回已注入的服务间调用器（未注入时为 nil）。
+func (s *Service) Invoker() Invoker { return s.invoker }
+
 // Start 启动 dispatch 协程，开始消费 mailbox。
 func (s *Service) Start() {
 	s.mu.Lock()

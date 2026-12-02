@@ -11,13 +11,13 @@ import (
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/service"
 	bag "github.com/kkk/gameserver/services/game/modules/bag"
+	user "github.com/kkk/gameserver/services/game/modules/user"
 )
 
 const defaultTimeout = 5 * time.Second
 
 // GameClient 服务级聚合调用方（spec §5.2）。
 type GameClient struct{ invoker service.Invoker }
-
 func NewGameClient(inv service.Invoker) *GameClient { return &GameClient{invoker: inv} }
 
 // To 指定目标 service_id。
@@ -70,6 +70,59 @@ func (c *GameBagClient) DropItem(req *bag.DropItemReq, cb func(*bag.DropItemResp
 			return
 		}
 		var resp bag.DropItemResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
+}
+
+func (r *GameRemote) User() *GameUserClient { return &GameUserClient{invoker: r.invoker, id: r.id} }
+
+type GameUserClient struct {
+	invoker service.Invoker
+	id      uint64
+}
+
+func (c *GameUserClient) Login(req *user.LoginReq, cb func(*user.LoginResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteUserLogin, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp user.LoginResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
+}
+
+func (c *GameUserClient) Logout(req *user.LogoutReq, cb func(*user.LogoutResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteUserLogout, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp user.LogoutResp
 		if err := decode(data, &resp); err != nil {
 			cb(nil, err)
 			return

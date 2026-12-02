@@ -5,5 +5,7 @@ package gen
 // 消息号常量，由 msgid.lock 分配，已分配号永不回收。
 const (
 	RouteBagQueryItem int32 = 1 // game.bag.QueryItem
-	RouteBagDropItem  int32 = 2 // game.bag.DropItem
+	RouteBagDropItem int32 = 2 // game.bag.DropItem
+	RouteUserLogin int32 = 3 // game.user.Login
+	RouteUserLogout int32 = 4 // game.user.Logout
 )

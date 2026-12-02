@@ -1,0 +1,251 @@
+// Package gate 实现接入层 gate 服务（spec §8.1~§8.5）：
+// 连接接入、上行转发到 game、下行回写客户端、断线重连补发、顶号踢下线。
+package gate
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/gob"
+	"time"
+
+	"github.com/kkk/gameserver/framework/envelope"
+	"github.com/kkk/gameserver/framework/log"
+	"github.com/kkk/gameserver/framework/network"
+	"github.com/kkk/gameserver/framework/protocol"
+	"github.com/kkk/gameserver/framework/service"
+	"github.com/kkk/gameserver/services/game/gen"
+	"github.com/kkk/gameserver/services/game/modules/user"
+)
+
+// Config gate 配置。
+type Config struct {
+	GateID       uint64
+	GameID       uint64 // 目标 game service_id
+	Addr         string
+	SessionTTL   time.Duration // offline 会话保留时长，默认 120s
+	CallTimeout  time.Duration // 上行转发超时，默认 5s
+	IdleTimeout  time.Duration // 连接空闲超时，0 不启用
+}
+
+// Gate 接入服务。
+type Gate struct {
+	cfg      Config
+	svc      *service.Service
+	server   network.Server
+	sessions *SessionManager
+	quit     chan struct{}
+}
+
+// New 创建 gate。
+func New(cfg Config) *Gate {
+	if cfg.SessionTTL <= 0 {
+		cfg.SessionTTL = 120 * time.Second
+	}
+	if cfg.CallTimeout <= 0 {
+		cfg.CallTimeout = 5 * time.Second
+	}
+	svc := service.NewService("gate", cfg.GateID)
+	g := &Gate{
+		cfg:      cfg,
+		svc:      svc,
+		server:   network.NewTCPServer(cfg.IdleTimeout),
+		sessions: NewSessionManager(cfg.GateID, cfg.SessionTTL),
+		quit:     make(chan struct{}),
+	}
+	// game -> gate 的内部消息：踢下线。
+	svc.RegisterHandler(protocol.RouteInternalKick, g.handleKick)
+	g.server.OnConnect(g.onConnect)
+	return g
+}
+
+// Service 返回 gate 的 service（供 router 注册）。
+func (g *Gate) Service() *service.Service { return g.svc }
+
+// Start 开始监听并启动会话清理。
+func (g *Gate) Start() error {
+	if err := g.server.Listen(g.cfg.Addr); err != nil {
+		return err
+	}
+	go g.cleanupLoop()
+	return nil
+}
+
+// Stop 停止监听并释放资源。
+func (g *Gate) Stop() error {
+	close(g.quit)
+	return g.server.Close()
+}
+
+func (g *Gate) onConnect(conn network.Conn) {
+	log.Info.Printf("gate: conn from %s", conn.RemoteAddr())
+	go g.readLoop(conn)
+}
+
+func (g *Gate) readLoop(conn network.Conn) {
+	for {
+		data, err := conn.Read()
+		if err != nil {
+			g.onDisconnect(conn)
+			return
+		}
+		frame, err := protocol.DecodeFrame(data)
+		if err != nil {
+			log.Warn.Printf("gate: bad frame from %s: %v", conn.RemoteAddr(), err)
+			continue
+		}
+		g.handleFrame(conn, frame)
+	}
+}
+
+func (g *Gate) handleFrame(conn network.Conn, frame *protocol.Frame) {
+	// 登录/重连
+	if frame.Route == gen.RouteUserLogin {
+		g.handleLogin(conn, frame)
+		return
+	}
+
+	sess := g.sessions.ByConn(conn)
+	if sess == nil || sess.State() != stateOnline {
+		g.writeError(conn, frame.Route, frame.Seq, envelope.CodeNotFound)
+		return
+	}
+	// 上行去重
+	if sess.CheckAndUpdateRecv(frame.Seq) {
+		log.Warn.Printf("gate: uid %d duplicate seq %d, dropped", sess.UID(), frame.Seq)
+		return
+	}
+	// 转发到 game
+	inv := g.svc.Invoker()
+	if inv == nil {
+		g.writeError(conn, frame.Route, frame.Seq, envelope.CodeInternal)
+		return
+	}
+	_ = inv.Call(sess.GameID(), frame.Route, sess.UID(), frame.Payload, g.cfg.CallTimeout,
+		func(payload []byte, code int32) {
+			g.writeToClient(sess, frame.Route, payload, code)
+		})
+}
+
+func (g *Gate) handleLogin(conn network.Conn, frame *protocol.Frame) {
+	var req user.LoginReq
+	if err := decode(frame.Payload, &req); err != nil {
+		g.writeError(conn, frame.Route, frame.Seq, envelope.CodeInternal)
+		return
+	}
+	inv := g.svc.Invoker()
+	if inv == nil {
+		g.writeError(conn, frame.Route, frame.Seq, envelope.CodeInternal)
+		return
+	}
+
+	_ = inv.Call(g.cfg.GameID, gen.RouteUserLogin, 0, frame.Payload, g.cfg.CallTimeout,
+		func(payload []byte, code int32) {
+			if code != envelope.CodeOK {
+				g.writeError(conn, frame.Route, frame.Seq, code)
+				return
+			}
+			var resp user.LoginResp
+			if err := decode(payload, &resp); err != nil {
+				g.writeError(conn, frame.Route, frame.Seq, envelope.CodeInternal)
+				return
+			}
+
+			sess, reconnected := g.sessions.Login(resp.UID, conn)
+			sess.Bind(resp.GameID, resp.Token)
+			log.Info.Printf("gate: uid %d login (reconnect=%v, reused=%v)", resp.UID, resp.Reconnect, reconnected)
+
+			// 重连：补发 seq > LastRecvSeq 的下行消息。
+			if req.LastRecvSeq > 0 {
+				for _, data := range sess.ReplaySince(req.LastRecvSeq) {
+					_ = conn.Write(data)
+				}
+			}
+
+			// 回登录响应（下行 seq 独立分配）。
+			g.writeToClient(sess, frame.Route, payload, envelope.CodeOK)
+		})
+}
+
+func (g *Gate) onDisconnect(conn network.Conn) {
+	sess := g.sessions.Detach(conn)
+	if sess != nil {
+		log.Info.Printf("gate: uid %d disconnected (session kept offline)", sess.UID())
+	} else {
+		log.Info.Printf("gate: conn %s closed", conn.RemoteAddr())
+	}
+}
+
+// handleKick game 通知踢下线（顶号）。
+func (g *Gate) handleKick(ctx *service.Context) {
+	uid := ctx.Env().UID
+	sess := g.sessions.ByUID(uid)
+	if sess == nil {
+		return
+	}
+	if conn := sess.Conn(); conn != nil {
+		_ = conn.Close()
+	}
+	sess.SetKicked()
+	g.sessions.Remove(uid)
+	log.Info.Printf("gate: uid %d kicked by new login", uid)
+}
+
+// writeToClient 下行帧：分配下行 seq、记录补发缓冲、写回客户端。
+func (g *Gate) writeToClient(sess *Session, route int32, payload []byte, code int32) {
+	conn := sess.Conn()
+	if conn == nil {
+		return // 断线中，消息已存补发缓冲（由 PushSend 时机保证）
+	}
+	seq := sess.NextSendSeq()
+	data := (&protocol.Frame{Route: route, Seq: seq, Payload: encodeDown(code, payload)}).Encode()
+	sess.RecordSend(seq, data)
+	if err := conn.Write(data); err != nil {
+		log.Warn.Printf("gate: write to uid %d failed: %v", sess.UID(), err)
+	}
+}
+
+// writeError 回错误帧。
+func (g *Gate) writeError(conn network.Conn, route int32, seq int64, code int32) {
+	data := (&protocol.Frame{Route: route, Seq: seq, Payload: encodeDown(code, nil)}).Encode()
+	if err := conn.Write(data); err != nil {
+		log.Warn.Printf("gate: write error frame failed: %v", err)
+	}
+}
+
+func (g *Gate) cleanupLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if n := g.sessions.CleanupExpired(); n > 0 {
+				log.Info.Printf("gate: cleaned %d expired sessions", n)
+			}
+		case <-g.quit:
+			return
+		}
+	}
+}
+
+// encodeDown 下行 payload：4B 错误码 + 业务负载（M3 接入层约定）。
+func encodeDown(code int32, payload []byte) []byte {
+	buf := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(buf[0:4], uint32(code))
+	copy(buf[4:], payload)
+	return buf
+}
+
+// DecodeDown 解析下行 payload（测试客户端用）。
+func DecodeDown(data []byte) (code int32, payload []byte) {
+	if len(data) < 4 {
+		return envelope.CodeInternal, nil
+	}
+	return int32(binary.BigEndian.Uint32(data[0:4])), data[4:]
+}
+
+func decode(data []byte, v interface{}) error {
+	if len(data) == 0 {
+		return nil
+	}
+	return gob.NewDecoder(bytes.NewReader(data)).Decode(v)
+}

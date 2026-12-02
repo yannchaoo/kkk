@@ -6,6 +6,8 @@ package gen
 var routeNames = map[int32]string{
 	1: "game.bag.QueryItem",
 	2: "game.bag.DropItem",
+	3: "game.user.Login",
+	4: "game.user.Logout",
 }
 
 // RouteName 返回消息号的可读名。

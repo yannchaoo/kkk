@@ -9,13 +9,16 @@ framework/     # 框架层
   envelope/    #   统一消息信封 + 错误码
   service/     #   Actor 服务模型（mailbox + 单 dispatch 协程 + panic 隔离）
   router/      #   消息路由（本进程 channel 直投 / 跨进程 transport）
-  transport/   #   跨进程传输（M1 为 TCP+gob，接口对齐 gRPC 语义）
+  transport/   #   跨进程传输（TCP+gob，接口对齐 gRPC 语义）
   rpc/         #   业务侧异步调用 API（Call/Send + pending 配对 + 超时）
   discovery/   #   服务发现抽象 + 内存实现
-  broadcast/   #   频道广播（M1 本进程 fanout）
+  broadcast/   #   频道广播（本进程 fanout）
   container/   #   基础设施组件容器（生命周期 + 依赖注入）
   msgid/       #   消息号中央注册表（msgid.lock 分配 + 查重）
-  log/         #   统一日志出口（M1 标准库，后续换 zap）
+  network/     #   接入层连接抽象 + TCP 服务（长度包头 + 空闲超时）
+  protocol/    #   客户端帧编解码（route + seq + payload）+ 内部消息号
+  token/       #   登录 token 签发/校验（HMAC，绑定 uid+gate）
+  log/         #   统一日志出口（标准库，后续换 zap）
 components/    # 基础设施组件
   mongo/       #   主存储（mongo-driver 封装）
   redis/       #   缓存 + 分布式锁（go-redis 封装）
@@ -24,8 +27,10 @@ components/    # 基础设施组件
 tools/         # 工具链
   rpcgen/      #   代码生成器（扫 api.go 导出接口 → 消息号 + stub + 注册胶水）
 services/      # 业务层
-  game/        #   game 服务（modules/bag 示例 + gen 生成代码）
-cmd/server/    # all-in-one 最小可运行示例
+  gate/        #   gate 接入服务（连接/会话/token/seq 去重/补发/顶号）
+  game/        #   game 服务（modules/bag + modules/user + gen 生成代码）
+cmd/server/    # all-in-one 框架示例（跨服务调用）
+cmd/gate-demo/ # M3 接入层集成 demo（登录→业务→断线重连→顶号）
 doc/           # 设计文档
 spec/          # 技术规格
 msgid.lock     # 消息号分配表（纳入版本库，已分配号永不回收）
@@ -34,10 +39,12 @@ msgid.lock     # 消息号分配表（纳入版本库，已分配号永不回收
 ## 快速开始
 
 ```bash
-go run ./cmd/server
+go run ./cmd/server      # 框架核心链路
+go run ./cmd/gate-demo   # 接入层全链路（登录 / 业务 / 断线重连 / 顶号）
 ```
 
-输出演示三条链路：跨服务 Call/Reply、handler 内发起调用（`ctx.Invoke().Call`）、频道广播 fanout。
+`cmd/server` 演示三条链路：跨服务 Call/Reply、handler 内发起调用（`ctx.Invoke().Call`）、频道广播 fanout。
+`cmd/gate-demo` 演示真实 TCP 客户端连 gate：登录 → 查背包 → 断线 → 重连补发 → 顶号踢旧。
 
 ## 代码生成（rpcgen）
 
@@ -59,8 +66,8 @@ go test ./...
 
 - **M1 框架骨架（已完成）**：envelope / service(actor) / router / rpc / transport / discovery / broadcast / container，进程内 channel 直投与跨服务异步调用全链路跑通，含 panic 隔离、mailbox 背压分级等关键语义。
 - **M2 基础设施 + 工具链（已完成）**：msgid 消息号注册表；rpcgen 代码生成器（消息号 + 聚合 stub + 注册胶水 + 可读名）；gametab 配置热更（fsnotify + 原子切换 + 失败保留旧表）；redis / mongo / etcd 组件封装；etcd 服务发现实现（lease 保活 + watch + 事务占位撞号 fail-fast）。
-- **M3 接入层（待实现）**：gate 多协议 + 登录鉴权 + 会话绑定 + 断线重连 + 顶号 + 上行去重。
-- **M4 业务层（待实现）**：game 服务 + 玩家实体 + 逐组件落库 + WAL 流水对账。
+- **M3 接入层（已完成）**：network 连接抽象 + TCP 服务（长度包头 + 空闲超时）；客户端帧协议；gate 接入服务（上行转发 / 下行回写）；会话绑定（uid↔gate/game）；token 签发与校验（HMAC）；登录鉴权 + 顶号仲裁（重连带有效 token 不踢、顶号踢旧）；断线重连（会话保留 120s + seq 补发）；上行 seq 环形窗口去重。
+- **M4 业务层（待实现）**：玩家实体（Entity + 组件 + 逐组件落库）+ WAL 流水对账。
 - **M5 跨服与广播（待实现）**：跨进程频道广播 + 跨服 world + 跨服玩法验证。
 
-> 说明：因环境无 protoc，跨进程传输用标准库 TCP+gob 实现，接口对齐 gRPC 的 Deliver/Push 语义，待引入 protoc/buf 后提供 gRPC 实现无缝替换；rpcgen 生成的 stub 同样先以 gob 编解码，M3 换 protobuf 后仅需改生成器与传输层。
+> 说明：因环境无 protoc，跨进程传输用标准库 TCP+gob 实现，接口对齐 gRPC 的 Deliver/Push 语义，待引入 protoc/buf 后提供 gRPC 实现无缝替换；rpcgen 生成的 stub 同样先以 gob 编解码，后续换 protobuf 后仅需改生成器与传输层。

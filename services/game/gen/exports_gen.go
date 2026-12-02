@@ -6,10 +6,11 @@ import (
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/service"
 	bag "github.com/kkk/gameserver/services/game/modules/bag"
+	user "github.com/kkk/gameserver/services/game/modules/user"
 )
 
 // RegisterGame 把 game 服务所有模块导出接口注册到 service。
-func RegisterGame(s *service.Service, bagAPI bag.BagAPI) {
+func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 	s.RegisterHandler(RouteBagQueryItem, func(ctx *service.Context) {
 		var req bag.QueryItemReq
 		if err := decode(ctx.Env().Payload, &req); err != nil {
@@ -46,4 +47,41 @@ func RegisterGame(s *service.Service, bagAPI bag.BagAPI) {
 		}
 		ctx.Reply(payload, envelope.CodeOK)
 	})
+	s.RegisterHandler(RouteUserLogin, func(ctx *service.Context) {
+		var req user.LoginReq
+		if err := decode(ctx.Env().Payload, &req); err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := userAPI.Login(ctx, &req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
+	s.RegisterHandler(RouteUserLogout, func(ctx *service.Context) {
+		var req user.LogoutReq
+		if err := decode(ctx.Env().Payload, &req); err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := userAPI.Logout(ctx, &req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
 }
+
