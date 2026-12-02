@@ -3,13 +3,20 @@ package player
 
 import (
 	"context"
+	"errors"
+	"strconv"
 	"sync"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/kkk/gameserver/framework/entity"
 	"github.com/kkk/gameserver/framework/log"
 	"github.com/kkk/gameserver/framework/store"
 	"github.com/kkk/gameserver/framework/wal"
 )
+
+// ErrNotLoaded 实体未加载（离线或尚未加载）。
+var ErrNotLoaded = errors.New("player: entity not loaded")
 
 // coreComponents 登录时加载的核心组件。
 var coreComponents = []string{"wallet"}
@@ -20,8 +27,9 @@ type Manager struct {
 	wal      wal.WAL
 	replayer *wal.Replayer
 
-	mu       sync.RWMutex
-	entities map[uint64]*entity.Entity
+	mu        sync.RWMutex
+	entities  map[uint64]*entity.Entity
+	loadGroup singleflight.Group // 同一 uid 并发 Load 只真正加载一次
 }
 
 // NewManager 创建玩家实体管理器。
@@ -36,7 +44,8 @@ func NewManager(repo store.Repository, w wal.WAL) *Manager {
 	return m
 }
 
-// Load 加载玩家实体（已在内存则直接返回；否则从存储恢复并补默认组件）。
+// Load 加载玩家实体（已在内存直接返回；否则从存储恢复并补默认组件）。
+// 同一 uid 的并发调用经 singleflight 合并，只真正加载一次。
 func (m *Manager) Load(ctx context.Context, uid uint64) (*entity.Entity, error) {
 	m.mu.RLock()
 	if e, ok := m.entities[uid]; ok {
@@ -45,22 +54,46 @@ func (m *Manager) Load(ctx context.Context, uid uint64) (*entity.Entity, error) 
 	}
 	m.mu.RUnlock()
 
-	data, err := m.repo.Load(ctx, uid, coreComponents)
+	v, err, _ := m.loadGroup.Do(strconv.FormatUint(uid, 10), func() (any, error) {
+		// double check
+		m.mu.RLock()
+		if e, ok := m.entities[uid]; ok {
+			m.mu.RUnlock()
+			return e, nil
+		}
+		m.mu.RUnlock()
+
+		data, err := m.repo.Load(ctx, uid, coreComponents)
+		if err != nil {
+			return nil, err
+		}
+		e := entity.New(uid)
+		for name, b := range data {
+			if err := e.Restore(name, b); err != nil {
+				return nil, err
+			}
+		}
+		ensureDefaults(e)
+
+		m.mu.Lock()
+		m.entities[uid] = e
+		m.mu.Unlock()
+		return e, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	e := entity.New(uid)
-	for name, b := range data {
-		if err := e.Restore(name, b); err != nil {
-			return nil, err
-		}
-	}
-	ensureDefaults(e)
+	return v.(*entity.Entity), nil
+}
 
-	m.mu.Lock()
-	m.entities[uid] = e
-	m.mu.Unlock()
-	return e, nil
+// GetLoaded 返回已加载实体；未加载（离线/从未加载）时返回 ErrNotLoaded，不触发加载。
+func (m *Manager) GetLoaded(uid uint64) (*entity.Entity, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if e, ok := m.entities[uid]; ok {
+		return e, nil
+	}
+	return nil, ErrNotLoaded
 }
 
 // Get 获取已加载实体。

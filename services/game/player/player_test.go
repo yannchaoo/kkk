@@ -3,6 +3,7 @@ package player
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 
 	"github.com/kkk/gameserver/framework/entity"
@@ -98,6 +99,46 @@ func TestComponentFactory(t *testing.T) {
 	}
 	if c.Name() != "wallet" {
 		t.Fatalf("unexpected name %q", c.Name())
+	}
+}
+
+// TestConcurrentLoad 验证同一 uid 并发 Load 只返回同一实体实例（singleflight）。
+func TestConcurrentLoad(t *testing.T) {
+	mgr, _ := newTestManager()
+	const n = 16
+	var wg sync.WaitGroup
+	es := make([]*entity.Entity, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			e, err := mgr.Load(context.Background(), 1)
+			if err != nil {
+				t.Errorf("load: %v", err)
+				return
+			}
+			es[i] = e
+		}(i)
+	}
+	wg.Wait()
+	for i := 1; i < n; i++ {
+		if es[i] != es[0] {
+			t.Fatal("concurrent Load returned different entity instances")
+		}
+	}
+}
+
+// TestGetLoaded 验证未加载时 GetLoaded 返回 ErrNotLoaded。
+func TestGetLoaded(t *testing.T) {
+	mgr, _ := newTestManager()
+	if _, err := mgr.GetLoaded(999); err != ErrNotLoaded {
+		t.Fatalf("want ErrNotLoaded, got %v", err)
+	}
+	if _, err := mgr.Load(context.Background(), 999); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.GetLoaded(999); err != nil {
+		t.Fatalf("after load got %v", err)
 	}
 }
 

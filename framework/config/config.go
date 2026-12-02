@@ -16,6 +16,7 @@ type NodeConfig struct {
 	Etcd       EtcdConfig    `yaml:"etcd"`
 	Mongo      MongoConfig   `yaml:"mongo"`
 	Redis      RedisConfig   `yaml:"redis"`
+	MySQL      MySQLConfig   `yaml:"mysql"`
 	Gametab    GametabConfig `yaml:"gametab"`
 }
 
@@ -60,6 +61,14 @@ type RedisConfig struct {
 	Addr     string `yaml:"addr"`
 	Password string `yaml:"password"`
 	DB       int    `yaml:"db"`
+}
+
+// MySQLConfig mysql 连接配置（可选）。
+type MySQLConfig struct {
+	DSN             string `yaml:"dsn"`
+	MaxOpenConns    int    `yaml:"max_open_conns"`
+	MaxIdleConns    int    `yaml:"max_idle_conns"`
+	ConnMaxLifetime string `yaml:"conn_max_lifetime"`
 }
 
 // GametabConfig 策划配置组件。

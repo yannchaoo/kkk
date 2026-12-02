@@ -39,6 +39,8 @@ type Discovery interface {
 	List() []Info
 	// ListWorld 返回指定 world 的服务实例（跨服发现用）。
 	ListWorld(world int64) []Info
+	// Instances 返回指定服务名的所有实例（可跨 world，用于区分同名服务）。
+	Instances(name string) []Info
 }
 
 // Memory 内存实现，适用于单进程 all-in-one 或开发环境。
@@ -94,6 +96,19 @@ func (d *Memory) ListWorld(world int64) []Info {
 	var out []Info
 	for _, info := range d.m {
 		if info.World == world {
+			out = append(out, info)
+		}
+	}
+	return out
+}
+
+// Instances 返回指定服务名的所有实例。
+func (d *Memory) Instances(name string) []Info {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var out []Info
+	for _, info := range d.m {
+		if info.Name == name {
 			out = append(out, info)
 		}
 	}

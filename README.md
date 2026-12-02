@@ -107,5 +107,12 @@ go test ./...
 - **配置驱动（已完成）**：`framework/app` 读 node.yaml 装配整套应用——按 `components` 加载并启动组件、按 `worlds/services` 调用业务注册的 `Spawn` 工厂创建并注册服务、统一启动/优雅停机；`cmd/server` 与 `cmd/gate-demo` 已改为配置驱动（服务列表/ID/参数全部来自 `etc/node.yaml`）。
 - **etcd 发现自动接线（已完成）**：`app.Run` 在无显式传入 `Discovery` 时，若 `components` 含 `etcd` 则用 etcd 组件 client 自动构造 `etcd.Discovery`（先启动组件 → 再建 router），否则回退内存实现；`App.Discovery()` 暴露当前实现，停机时按序关闭自建发现。已用嵌入式 etcd 集成测试验证服务写入 `/serviceids/`。
 - **etcd `/worlds/` 双写（已完成）**：Register 用**同一事务**同时写 `/serviceids/{id}`（全局唯一占位）与 `/worlds/{worldID}/services/{id}`（按 world 索引），撞号时两边都不写入；Deregister 事务双删。本地路由表仍从 `/serviceids/` watch 维护，`/worlds/` 作为按 world 查询的只读视图。
+- **P2 收尾（已完成）**：
+  - `discovery.Instances(name)`：按服务名列所有实例（跨 world 可用）。
+  - etcd **lease 自愈**：KeepAlive 通道关闭后自动重新 Grant + 重新占位；rpc 对 `ErrInstanceGone` 做有限重试。
+  - player **singleflight** 加载：同一 uid 并发 Load 只真正加载一次；`GetLoaded` 对未加载返回 `ErrNotLoaded`。
+  - wal **后台修复循环** `Replayer.Run(ctx, interval)`：进程内单例，定期扫描 init 流水重放（跨进程需配合选主）。
+  - **mysql 组件**：`database/sql` + go-sql-driver，连接池参数可配，接入 app。
+  - **zap 日志后端**：`log.SetupZap(cfg)` 把输出接入 zap（JSON/console、级别），`log.Info.Printf` 等调用无需改动，`log.Reset()` 可恢复。
 
 > 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。

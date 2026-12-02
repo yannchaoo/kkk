@@ -3,7 +3,7 @@ process:
   id: 1000000
   grpc_addr: 0.0.0.0:9001
 
-components: [log, mongo, redis, etcd, gametab]
+components: [log, mongo, redis, etcd, gametab, mysql]
 
 worlds:
   - id: 1
@@ -34,6 +34,12 @@ mongo:
 redis:
   addr: 127.0.0.1:6379
   db: 0
+
+mysql:
+  dsn: "game:game@tcp(127.0.0.1:3306)/game?parseTime=true"
+  max_open_conns: 16
+  max_idle_conns: 8
+  conn_max_lifetime: 1h
 
 gametab:
   dir: data/tables

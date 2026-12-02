@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
@@ -136,21 +137,58 @@ func (d *Discovery) Register(info discovery.Info) error {
 		return fmt.Errorf("service_id %d already taken", info.ID)
 	}
 
-	// 保活续租。
-	ch, err := d.client.KeepAlive(context.Background(), lease.ID)
-	if err != nil {
-		return err
-	}
-	go func() {
-		for range ch { // 丢弃响应，KeepAlive 持续续租。
-		}
-	}()
-
 	d.mu.Lock()
 	d.leases[info.ID] = lease.ID
 	d.local[info.ID] = info
 	d.mu.Unlock()
+
+	// 后台保活（断线自愈）。
+	go d.keepAlive(info, lease.ID)
 	return nil
+}
+
+// keepAlive 持续续租；lease 失效（通道关闭）时重新 Grant + 重新占位（自愈）。
+func (d *Discovery) keepAlive(info discovery.Info, leaseID clientv3.LeaseID) {
+	for {
+		ch, err := d.client.KeepAlive(context.Background(), leaseID)
+		if err != nil {
+			log.Warn.Printf("etcd discovery: keepalive %d error: %v, retrying", info.ID, err)
+			time.Sleep(time.Second)
+			continue
+		}
+		for range ch { // 正常续租期间丢弃响应
+		}
+
+		// 通道关闭：lease 丢失，重新占位。
+		log.Warn.Printf("etcd discovery: lease for %d lost, re-registering", info.ID)
+		newLease, err := d.client.Grant(context.Background(), leaseTTL)
+		if err != nil {
+			time.Sleep(time.Second)
+			continue
+		}
+		val, err := json.Marshal(info)
+		if err != nil {
+			time.Sleep(time.Second)
+			continue
+		}
+		idsKey := d.prefix + strconv.FormatUint(info.ID, 10)
+		worldKey := d.worldKey(info.World, info.ID)
+		if _, err := d.client.Txn(context.Background()).
+			Then(
+				clientv3.OpPut(idsKey, string(val), clientv3.WithLease(newLease.ID)),
+				clientv3.OpPut(worldKey, string(val), clientv3.WithLease(newLease.ID)),
+			).Commit(); err != nil {
+			log.Warn.Printf("etcd discovery: re-register %d failed: %v", info.ID, err)
+			time.Sleep(time.Second)
+			continue
+		}
+		d.mu.Lock()
+		d.leases[info.ID] = newLease.ID
+		d.local[info.ID] = info
+		d.mu.Unlock()
+		leaseID = newLease.ID
+		log.Info.Printf("etcd discovery: service %d re-registered (lease %d)", info.ID, newLease.ID)
+	}
 }
 
 // Deregister 注销服务实例：事务双删 /serviceids/ 与 /worlds/ 索引。
@@ -200,6 +238,19 @@ func (d *Discovery) ListWorld(world int64) []discovery.Info {
 	var out []discovery.Info
 	for _, info := range d.local {
 		if info.World == world {
+			out = append(out, info)
+		}
+	}
+	return out
+}
+
+// Instances 返回指定服务名的所有实例。
+func (d *Discovery) Instances(name string) []discovery.Info {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var out []discovery.Info
+	for _, info := range d.local {
+		if info.Name == name {
 			out = append(out, info)
 		}
 	}

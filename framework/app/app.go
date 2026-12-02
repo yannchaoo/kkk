@@ -12,6 +12,7 @@ import (
 	"github.com/kkk/gameserver/components/etcd"
 	"github.com/kkk/gameserver/components/gametab"
 	"github.com/kkk/gameserver/components/mongo"
+	"github.com/kkk/gameserver/components/mysql"
 	"github.com/kkk/gameserver/components/redis"
 	"github.com/kkk/gameserver/framework/broadcast"
 	"github.com/kkk/gameserver/framework/config"
@@ -200,6 +201,20 @@ func loadComponents(cfg *config.NodeConfig, cont *container.Container) (*etcd.Et
 		case "redis":
 			if err := cont.Add(redis.New(cfg.Redis.Addr, cfg.Redis.Password, cfg.Redis.DB)); err != nil {
 				return nil, fmt.Errorf("app: add redis: %w", err)
+			}
+		case "mysql":
+			my := mysql.New(cfg.MySQL.DSN)
+			if cfg.MySQL.MaxOpenConns > 0 {
+				my.MaxOpenConns = cfg.MySQL.MaxOpenConns
+			}
+			if cfg.MySQL.MaxIdleConns > 0 {
+				my.MaxIdleConns = cfg.MySQL.MaxIdleConns
+			}
+			if d := parseDuration(cfg.MySQL.ConnMaxLifetime); d > 0 {
+				my.ConnMaxLifetime = d
+			}
+			if err := cont.Add(my); err != nil {
+				return nil, fmt.Errorf("app: add mysql: %w", err)
 			}
 		case "etcd":
 			etcdComp = etcd.New(cfg.Etcd.Endpoints)

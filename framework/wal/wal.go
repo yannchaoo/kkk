@@ -17,7 +17,10 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/kkk/gameserver/framework/log"
 )
 
 // Status 流水状态。
@@ -125,6 +128,7 @@ type Handler func(ctx context.Context, op Op) error
 type Replayer struct {
 	wal      WAL
 	handlers map[string]Handler
+	running  atomic.Bool
 }
 
 // NewReplayer 创建对账修复器。
@@ -153,6 +157,36 @@ func (r *Replayer) ReplayUID(ctx context.Context, uid uint64) (int, error) {
 		return 0, err
 	}
 	return r.replay(ctx, ops)
+}
+
+// Run 启动后台对账修复循环：每 interval 扫描一次未完成流水并重放。
+// 进程内单例（同一 Replayer 只允许一个循环）；跨进程需配合选主（如 etcd）避免重复执行。
+// 重放按流水写入顺序串行执行（同一 uid 的多条流水天然有序）。
+func (r *Replayer) Run(ctx context.Context, interval time.Duration) {
+	if !r.running.CompareAndSwap(false, true) {
+		log.Warn.Printf("wal: repair loop already running")
+		return
+	}
+	defer r.running.Store(false)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			log.Info.Printf("wal: repair loop stopped")
+			return
+		case <-ticker.C:
+			n, err := r.ReplayAll(ctx)
+			if err != nil {
+				log.Warn.Printf("wal: repair failed: %v", err)
+				continue
+			}
+			if n > 0 {
+				log.Info.Printf("wal: repaired %d ops", n)
+			}
+		}
+	}
 }
 
 func (r *Replayer) replay(ctx context.Context, ops []Op) (int, error) {

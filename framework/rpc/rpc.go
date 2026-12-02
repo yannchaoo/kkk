@@ -6,6 +6,7 @@
 package rpc
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -97,10 +98,31 @@ func (m *Manager) call(srcID uint64, dstID uint64, route int32, uid int64, paylo
 	m.mu.Unlock()
 
 	if err := m.router.Deliver(env); err != nil {
-		m.remove(seq)
-		return err
+		// 目标实例可能刚下线/路由表未同步，对 ErrInstanceGone 做有限重试。
+		if errors.Is(err, router.ErrInstanceGone) {
+			err = m.deliverWithRetry(env, 3)
+		}
+		if err != nil {
+			m.remove(seq)
+			return err
+		}
 	}
 	return nil
+}
+
+// deliverWithRetry 对 ErrInstanceGone 做有限重试（每次重新走路由查找）。
+func (m *Manager) deliverWithRetry(env *envelope.Envelope, attempts int) error {
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = m.router.Deliver(env); err == nil {
+			return nil
+		}
+		if !errors.Is(err, router.ErrInstanceGone) {
+			return err
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	return err
 }
 
 func (m *Manager) send(srcID uint64, dstID uint64, route int32, uid int64, payload []byte) error {
