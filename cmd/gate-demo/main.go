@@ -71,7 +71,7 @@ func spawnGate(cfg *config.ServiceConfig, _ *config.WorldConfig, a *app.App) (*s
 	g := gate.New(gate.Config{
 		GateID:      cfg.ID,
 		GameID:      gameCfg.ID,
-		Addr:        cfg.Listen["tcp"],
+		Listen:      cfg.Listen, // 三协议：tcp/ws/kcp
 		SessionTTL:  parseDuration(cfg.SessionTTL, 120*time.Second),
 		CallTimeout: 3 * time.Second,
 	})

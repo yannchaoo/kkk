@@ -21,7 +21,7 @@ type TCPServer struct {
 	closed    chan struct{}
 
 	mu    sync.Mutex
-	conns map[*tcpConn]struct{}
+	conns map[*streamConn]struct{}
 }
 
 // NewTCPServer 创建 TCP 服务端。idle 为读空闲超时（0 不启用）。
@@ -29,7 +29,7 @@ func NewTCPServer(idle time.Duration) *TCPServer {
 	return &TCPServer{
 		idle:   idle,
 		closed: make(chan struct{}),
-		conns:  make(map[*tcpConn]struct{}),
+		conns:  make(map[*streamConn]struct{}),
 	}
 }
 
@@ -63,7 +63,7 @@ func (s *TCPServer) acceptLoop() {
 				return
 			}
 		}
-		c := &tcpConn{nc: nc, idle: s.idle}
+		c := &streamConn{nc: nc, idle: s.idle}
 		s.mu.Lock()
 		s.conns[c] = struct{}{}
 		s.mu.Unlock()
@@ -75,7 +75,7 @@ func (s *TCPServer) acceptLoop() {
 	}
 }
 
-func (s *TCPServer) serveConn(c *tcpConn) {
+func (s *TCPServer) serveConn(c *streamConn) {
 	defer func() {
 		c.Close()
 		s.mu.Lock()
@@ -101,14 +101,14 @@ func (s *TCPServer) Close() error {
 		for c := range s.conns {
 			_ = c.Close()
 		}
-		s.conns = make(map[*tcpConn]struct{})
+		s.conns = make(map[*streamConn]struct{})
 		s.mu.Unlock()
 	})
 	return nil
 }
 
-// tcpConn TCP 连接实现。
-type tcpConn struct {
+// streamConn 流式连接帧实现（4B 长度包头 + 负载），TCP 与 KCP 共用。
+type streamConn struct {
 	nc   net.Conn
 	idle time.Duration
 
@@ -117,14 +117,14 @@ type tcpConn struct {
 	done      chan struct{}
 }
 
-func (c *tcpConn) ensureDone() {
+func (c *streamConn) ensureDone() {
 	if c.done == nil {
 		c.done = make(chan struct{})
 	}
 }
 
 // Read 读取一帧（4B 长度包头 + 负载）。
-func (c *tcpConn) Read() ([]byte, error) {
+func (c *streamConn) Read() ([]byte, error) {
 	c.ensureDone()
 	if c.idle > 0 {
 		_ = c.nc.SetReadDeadline(time.Now().Add(c.idle))
@@ -148,7 +148,7 @@ func (c *tcpConn) Read() ([]byte, error) {
 }
 
 // Write 写入一帧（自动加长度包头，并发安全）。
-func (c *tcpConn) Write(data []byte) error {
+func (c *streamConn) Write(data []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	var lenBuf [4]byte
@@ -161,7 +161,7 @@ func (c *tcpConn) Write(data []byte) error {
 }
 
 // Close 关闭连接（幂等）。
-func (c *tcpConn) Close() error {
+func (c *streamConn) Close() error {
 	c.ensureDone()
 	var err error
 	c.closeOnce.Do(func() {
@@ -172,4 +172,4 @@ func (c *tcpConn) Close() error {
 }
 
 // RemoteAddr 对端地址。
-func (c *tcpConn) RemoteAddr() string { return c.nc.RemoteAddr().String() }
+func (c *streamConn) RemoteAddr() string { return c.nc.RemoteAddr().String() }

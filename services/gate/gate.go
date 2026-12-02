@@ -4,6 +4,7 @@ package gate
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"time"
 
@@ -19,19 +20,20 @@ import (
 
 // Config gate 配置。
 type Config struct {
-	GateID       uint64
-	GameID       uint64 // 目标 game service_id
-	Addr         string
-	SessionTTL   time.Duration // offline 会话保留时长，默认 120s
-	CallTimeout  time.Duration // 上行转发超时，默认 5s
-	IdleTimeout  time.Duration // 连接空闲超时，0 不启用
+	GateID      uint64
+	GameID      uint64 // 目标 game service_id
+	Addr        string // 兼容旧配置：Listen 为空时作为 tcp 地址
+	Listen      map[string]string // 协议 -> 监听地址：{"tcp":..., "ws":..., "kcp":...}
+	SessionTTL  time.Duration     // offline 会话保留时长，默认 120s
+	CallTimeout time.Duration     // 上行转发超时，默认 5s
+	IdleTimeout time.Duration     // 连接空闲超时，0 不启用
 }
 
 // Gate 接入服务。
 type Gate struct {
 	cfg      Config
 	svc      *service.Service
-	server   network.Server
+	servers  []network.Server // 多协议监听器
 	sessions *SessionManager
 	quit     chan struct{}
 	stopOnce sync.Once
@@ -49,23 +51,40 @@ func New(cfg Config) *Gate {
 	g := &Gate{
 		cfg:      cfg,
 		svc:      svc,
-		server:   network.NewTCPServer(cfg.IdleTimeout),
 		sessions: NewSessionManager(cfg.GateID, cfg.SessionTTL),
 		quit:     make(chan struct{}),
 	}
 	// game -> gate 的内部消息：踢下线。
 	svc.RegisterHandler(protocol.RouteInternalKick, g.handleKick)
-	g.server.OnConnect(g.onConnect)
 	return g
 }
 
 // Service 返回 gate 的 service（供 router 注册）。
 func (g *Gate) Service() *service.Service { return g.svc }
 
-// Start 开始监听并启动会话清理。
+// Start 按配置启动多协议监听（tcp/ws/kcp），并启动会话清理。
 func (g *Gate) Start() error {
-	if err := g.server.Listen(g.cfg.Addr); err != nil {
-		return err
+	listen := g.cfg.Listen
+	if len(listen) == 0 {
+		listen = map[string]string{"tcp": g.cfg.Addr}
+	}
+	for proto, addr := range listen {
+		var srv network.Server
+		switch proto {
+		case "tcp":
+			srv = network.NewTCPServer(g.cfg.IdleTimeout)
+		case "ws":
+			srv = network.NewWSServer(g.cfg.IdleTimeout)
+		case "kcp":
+			srv = network.NewKCPServer(g.cfg.IdleTimeout)
+		default:
+			return fmt.Errorf("gate: unknown protocol %q", proto)
+		}
+		srv.OnConnect(g.onConnect)
+		if err := srv.Listen(addr); err != nil {
+			return fmt.Errorf("gate: listen %s on %s: %w", proto, addr, err)
+		}
+		g.servers = append(g.servers, srv)
 	}
 	go g.cleanupLoop()
 	return nil
@@ -75,9 +94,13 @@ func (g *Gate) Start() error {
 func (g *Gate) Stop() error {
 	var err error
 	g.stopOnce.Do(func() {
-		err = g.server.Close() // 1. 不再接新连接
-		g.sessions.CloseAll()  // 2. 关闭现有连接、清空会话
-		close(g.quit)          // 3. 停止 cleanupLoop
+		for _, srv := range g.servers {
+			if e := srv.Close(); e != nil && err == nil {
+				err = e
+			}
+		}
+		g.sessions.CloseAll()
+		close(g.quit)
 		log.Info.Printf("gate: stopped")
 	})
 	return err

@@ -14,6 +14,7 @@ worlds:
         listen:
           tcp: 0.0.0.0:7001
           ws: 0.0.0.0:7002
+          kcp: 0.0.0.0:7003
         session_ttl: 120s
         replay_buffer: 256
       - id: 1000002

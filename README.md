@@ -15,7 +15,7 @@ framework/     # 框架层
   broadcast/   #   频道广播（本进程 fanout）
   container/   #   基础设施组件容器（生命周期 + 依赖注入）
   msgid/       #   消息号中央注册表（msgid.lock 分配 + 查重）
-  network/     #   接入层连接抽象 + TCP 服务（长度包头 + 空闲超时）
+  network/     #   接入层连接抽象 + TCP/WebSocket/KCP 三协议服务
   protocol/    #   客户端帧编解码（route + seq + payload）+ 内部消息号
   token/       #   登录 token 签发/校验（HMAC，绑定 uid+gate）
   entity/      #   玩家实体 + 轻充血组件 + 实体内事件总线 + 组件工厂
@@ -114,5 +114,6 @@ go test ./...
   - wal **后台修复循环** `Replayer.Run(ctx, interval)`：进程内单例，定期扫描 init 流水重放（跨进程需配合选主）。
   - **mysql 组件**：`database/sql` + go-sql-driver，连接池参数可配，接入 app。
   - **zap 日志后端**：`log.SetupZap(cfg)` 把输出接入 zap（JSON/console、级别），`log.Info.Printf` 等调用无需改动，`log.Reset()` 可恢复。
+- **三协议接入（已完成）**：network 统一 Conn/Server 抽象——TCP 与 KCP 共用长度包头帧（`streamConn`），WebSocket 以单条 WS 消息为一帧；gate 按 node.yaml 的 `listen` 同时启动 tcp/ws/kcp；三协议 echo 测试与 gate-demo（三端口同时监听）验证通过。
 
 > 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。
