@@ -16,8 +16,14 @@ import (
 
 const (
 	defaultPrefix = "/serviceids/"
-	leaseTTL      = 10 // 秒，与 spec §6.1 一致
+	worldPrefix   = "/worlds/" // /worlds/{worldID}/services/{id}：按 world 组织的查询视图
+	leaseTTL      = 10          // 秒，与 spec §6.1 一致
 )
+
+// worldKey 生成 world 索引 key。
+func (d *Discovery) worldKey(world int64, id uint64) string {
+	return worldPrefix + strconv.FormatInt(world, 10) + "/services/" + strconv.FormatUint(id, 10)
+}
 
 // Discovery 基于 etcd 的 discovery.Discovery 实现。
 //
@@ -97,9 +103,11 @@ func (d *Discovery) watchLoop(ctx context.Context) {
 	}
 }
 
-// Register 注册服务实例：etcd 事务占位（撞号 fail-fast）+ lease 保活。
+// Register 注册服务实例：etcd 事务双写（/serviceids/ 全局占位 + /worlds/ 索引，原子）
+// + lease 保活。
 func (d *Discovery) Register(info discovery.Info) error {
-	key := d.prefix + strconv.FormatUint(info.ID, 10)
+	idsKey := d.prefix + strconv.FormatUint(info.ID, 10)
+	worldKey := d.worldKey(info.World, info.ID)
 	val, err := json.Marshal(info)
 	if err != nil {
 		return err
@@ -110,10 +118,16 @@ func (d *Discovery) Register(info discovery.Info) error {
 		return err
 	}
 
-	// 事务：key 不存在才 put（service_id 全局唯一占位）。
+	// 事务：两个 key 都不存在才同时 put，保证撞号时两边都不写入（一致性）。
 	resp, err := d.client.Txn(context.Background()).
-		If(clientv3.Compare(clientv3.CreateRevision(key), "=", 0)).
-		Then(clientv3.OpPut(key, string(val), clientv3.WithLease(lease.ID))).
+		If(
+			clientv3.Compare(clientv3.CreateRevision(idsKey), "=", 0),
+			clientv3.Compare(clientv3.CreateRevision(worldKey), "=", 0),
+		).
+		Then(
+			clientv3.OpPut(idsKey, string(val), clientv3.WithLease(lease.ID)),
+			clientv3.OpPut(worldKey, string(val), clientv3.WithLease(lease.ID)),
+		).
 		Commit()
 	if err != nil {
 		return err
@@ -139,18 +153,24 @@ func (d *Discovery) Register(info discovery.Info) error {
 	return nil
 }
 
-// Deregister 注销服务实例。
+// Deregister 注销服务实例：事务双删 /serviceids/ 与 /worlds/ 索引。
 func (d *Discovery) Deregister(id uint64) error {
 	d.mu.Lock()
 	leaseID, ok := d.leases[id]
+	info, hasInfo := d.local[id]
 	delete(d.leases, id)
 	delete(d.local, id)
 	d.mu.Unlock()
 
+	// Revoke lease 会级联删除绑定的两个 key；再显式删一次兜底（lease 可能已过期）。
 	if ok {
 		_, _ = d.client.Revoke(context.Background(), leaseID)
 	}
-	_, err := d.client.Delete(context.Background(), d.prefix+strconv.FormatUint(id, 10))
+	ops := []clientv3.Op{clientv3.OpDelete(d.prefix + strconv.FormatUint(id, 10))}
+	if hasInfo {
+		ops = append(ops, clientv3.OpDelete(d.worldKey(info.World, id)))
+	}
+	_, err := d.client.Txn(context.Background()).Then(ops...).Commit()
 	return err
 }
 

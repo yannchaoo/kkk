@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"context"
 	"net/url"
 	"testing"
 	"time"
@@ -83,6 +84,19 @@ func TestDiscoveryEtcd(t *testing.T) {
 		t.Fatalf("get after register: %+v ok=%v", got, ok)
 	}
 
+	// 验证 /worlds/ 双写：两个前缀都必须存在。
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, key := range []string{"/serviceids/1001", "/worlds/1/services/1001"} {
+		resp, err := cli.Get(ctx, key)
+		if err != nil {
+			t.Fatalf("get %s: %v", key, err)
+		}
+		if len(resp.Kvs) == 0 {
+			t.Fatalf("key %s not written (dual-write failed)", key)
+		}
+	}
+
 	// 撞号 fail-fast（事务占位）。
 	if err := d.Register(info); err == nil {
 		t.Fatal("want duplicate service_id error")
@@ -98,4 +112,15 @@ func TestDiscoveryEtcd(t *testing.T) {
 		t.Fatalf("deregister: %v", err)
 	}
 	waitFor(t, func() bool { _, ok := d.Get(1001); return !ok })
+
+	// 验证 /worlds/ 也删除（双删）。
+	for _, key := range []string{"/serviceids/1001", "/worlds/1/services/1001"} {
+		resp, err := cli.Get(ctx, key)
+		if err != nil {
+			t.Fatalf("get %s: %v", key, err)
+		}
+		if len(resp.Kvs) != 0 {
+			t.Fatalf("key %s not deleted after deregister", key)
+		}
+	}
 }

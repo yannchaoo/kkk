@@ -96,11 +96,13 @@ worlds:
 	defer cli.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	resp, err := cli.Get(ctx, "/serviceids/200")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(resp.Kvs) == 0 {
-		t.Fatal("service 200 not persisted in etcd")
+	for _, key := range []string{"/serviceids/200", "/worlds/1/services/200"} {
+		resp, err := cli.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Kvs) == 0 {
+			t.Fatalf("key %s not persisted in etcd", key)
+		}
 	}
 }
