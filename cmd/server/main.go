@@ -95,9 +95,8 @@ func main() {
 	time.Sleep(300 * time.Millisecond)
 
 	// 优雅关闭。
-	game.Stop()
-	scene.Stop()
-	_ = trans.Close()
+	// 优雅关闭：注销发现 + 逆序停服务 + 关传输。
+	r.Stop()
 	log.Info.Printf("demo finished")
 }
 

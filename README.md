@@ -21,7 +21,8 @@ framework/     # 框架层
   entity/      #   玩家实体 + 轻充血组件 + 实体内事件总线 + 组件工厂
   store/       #   组件存储抽象（逐组件分表）+ 内存实现
     mongostore/#     基于 mongo 的 Repository 实现
-  wal/         #   操作流水 + 幂等重放 + 对账修复
+  wal/         #   操作流水 + 幂等重放 + 对账修复（Memory / Mongo）
+  config/      #   node.yaml 节点配置解析与校验
   log/         #   统一日志出口（标准库，后续换 zap）
 components/    # 基础设施组件
   mongo/       #   主存储（mongo-driver 封装）
@@ -95,5 +96,10 @@ go test ./...
 - **M5 跨服与广播（已完成）**：Envelope.Channel + router 跨进程广播派发（DstID=0 经 broadcastHandler）；broadcast 跨进程（消息量=进程数，按 addr 去重，对端 fanout）；discovery.ListWorld 按 world 发现；跨服 room 服务（cross/gen）；cmd/cross-demo 双进程验证跨进程 Call、结算回传本服发奖、跨进程频道广播。
 - **protobuf 化（已完成）**：Envelope 与业务 DTO 全部改为 protobuf 编解码（替代 gob）；跨进程传输与 RPC stub 均用 `proto.Marshal/Unmarshal`；proto 定义在 `proto/`，pb 代码在 `gen/`，生成器为 `tools/protogen`（protocompile，无需 protoc）。
 - **gRPC 传输（已完成）**：`transport.GRPC` 基于 gRPC 运行时实现，Transport service 提供 Deliver/Push 两个方法；Deliver 投递 Envelope 后立即返回 ack，业务响应作为独立 Envelope 由对端反向 Deliver 送回（与框架"响应即消息"模型一致）；连接按地址复用（grpc.NewClient），demo 与跨进程广播测试均已切到 gRPC。TCP 实现保留为备选。
+- **P0 补齐（已完成）**：
+  - 优雅停机：`router.Stop()` 先对本地服务 `discovery.Deregister` 停止接新流量，再逆序停止服务、关闭传输；`gate.Stop()` 排空会话（关连接、清空映射、停清理协程）。demo 已改用该流程。
+  - mongo WAL：`wal.Mongo` 以 `_id=op_id` 天然幂等去重，`MarkApplied` 更新 status，`Pending/PendingByUID` 按 at 升序扫描 init 流水，自动建对账索引；E11000 转 ErrDuplicate。
+  - config 组件：`config.Load` 解析 node.yaml（process/worlds/services/etcd/mongo/redis/gametab），启动期校验 service_id 全局唯一（撞号 fail-fast）；示例见 `etc/node.yaml`。
+  - 真实依赖集成测试：redis 用 miniredis（真实 Redis 协议，连接/读写/分布式锁）、discovery 用**嵌入式 etcd**（真实 lease/watch/撞号 fail-fast/注销）均通过。
 
-> 说明：Deliver 采用"消息管道"语义（投递 + ack，响应反向回传），而非同步等待业务响应——这与框架的异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。
+> 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。

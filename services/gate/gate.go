@@ -4,6 +4,7 @@ package gate
 
 import (
 	"encoding/binary"
+	"sync"
 	"time"
 
 	"github.com/kkk/gameserver/framework/envelope"
@@ -33,6 +34,7 @@ type Gate struct {
 	server   network.Server
 	sessions *SessionManager
 	quit     chan struct{}
+	stopOnce sync.Once
 }
 
 // New 创建 gate。
@@ -69,10 +71,16 @@ func (g *Gate) Start() error {
 	return nil
 }
 
-// Stop 停止监听并释放资源。
+// Stop 排空式停机：停止接新连接 → 关闭所有会话连接并标记离线 → 停止后台清理。
 func (g *Gate) Stop() error {
-	close(g.quit)
-	return g.server.Close()
+	var err error
+	g.stopOnce.Do(func() {
+		err = g.server.Close() // 1. 不再接新连接
+		g.sessions.CloseAll()  // 2. 关闭现有连接、清空会话
+		close(g.quit)          // 3. 停止 cleanupLoop
+		log.Info.Printf("gate: stopped")
+	})
+	return err
 }
 
 func (g *Gate) onConnect(conn network.Conn) {

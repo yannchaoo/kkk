@@ -128,10 +128,9 @@ func main() {
 		log.Warn.Printf("[demo] cross-process broadcast NOT delivered")
 	}
 
-	roomSvc.Stop()
-	gameSvc.Stop()
-	_ = transA.Close()
-	_ = transB.Close()
+	// 两个"进程"各自优雅停机。
+	routerA.Stop()
+	routerB.Stop()
 	log.Info.Printf("cross-demo finished")
 }
 

@@ -277,3 +277,22 @@ func (m *SessionManager) CleanupExpired() int {
 	}
 	return n
 }
+
+// CloseAll 停机排空：关闭所有会话连接并清空映射表。
+func (m *SessionManager) CloseAll() {
+	m.mu.Lock()
+	sessions := make([]*Session, 0, len(m.byUID))
+	for _, s := range m.byUID {
+		sessions = append(sessions, s)
+	}
+	m.byUID = make(map[int64]*Session)
+	m.byConn = make(map[network.Conn]*Session)
+	m.mu.Unlock()
+
+	for _, s := range sessions {
+		if c := s.Conn(); c != nil {
+			_ = c.Close()
+		}
+		s.DetachConn()
+	}
+}

@@ -1,0 +1,40 @@
+process:
+  name: node-1
+  grpc_addr: 0.0.0.0:9001
+
+components: [log, mongo, redis, etcd, gametab]
+
+worlds:
+  - id: 1
+    watch_worlds: [9001]
+    services:
+      - id: 1000001
+        name: gate
+        listen:
+          tcp: 0.0.0.0:7001
+          ws: 0.0.0.0:7002
+        session_ttl: 120s
+        replay_buffer: 256
+      - id: 1000002
+        name: game
+        mailbox_size: 8096
+      - id: 1000003
+        name: scene
+        mailbox_size: 8096
+
+etcd:
+  endpoints: [127.0.0.1:2379]
+  dial_timeout: 5s
+
+mongo:
+  uri: mongodb://127.0.0.1:27017
+  database: game
+
+redis:
+  addr: 127.0.0.1:6379
+  db: 0
+
+gametab:
+  dir: data/tables
+  watch: true
+  etcd_signal: true

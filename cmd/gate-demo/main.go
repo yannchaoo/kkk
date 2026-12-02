@@ -62,9 +62,9 @@ func main() {
 
 	runDemo()
 
-	g.Stop()
-	gameSvc.Stop()
-	_ = trans.Close()
+	// 优雅关闭：先停接入层（排空会话），再停 router（注销发现 + 停服务 + 关传输）。
+	_ = g.Stop()
+	r.Stop()
 	log.Info.Printf("gate-demo finished")
 }
 

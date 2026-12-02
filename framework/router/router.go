@@ -26,6 +26,7 @@ type Router struct {
 
 	mu    sync.RWMutex
 	local map[uint64]*service.Service // service_id -> 本进程服务
+	order []*service.Service          // 注册顺序（停机时逆序停止）
 
 	// replyHandler 由 RPC 层注入，Register 服务时转发给 Service。
 	replyHandler func(*service.Message)
@@ -68,10 +69,34 @@ func (r *Router) Start() error {
 	return r.trans.Serve(r.selfAddr)
 }
 
+// Stop 优雅停机：先注销发现（停止接新流量）→ 逆序停止本进程服务 → 关闭传输。
+func (r *Router) Stop() {
+	r.mu.Lock()
+	order := append([]*service.Service(nil), r.order...)
+	r.mu.Unlock()
+
+	// 1. 从服务发现注销，让其他进程不再路由到本进程。
+	for _, svc := range order {
+		if err := r.disc.Deregister(svc.ID()); err != nil {
+			log.Warn.Printf("router: deregister %d failed: %v", svc.ID(), err)
+		}
+	}
+	// 2. 逆序停止服务（先停后注册的）。
+	for i := len(order) - 1; i >= 0; i-- {
+		order[i].Stop()
+	}
+	// 3. 关闭跨进程传输。
+	if err := r.trans.Close(); err != nil {
+		log.Warn.Printf("router: close transport failed: %v", err)
+	}
+	log.Info.Printf("router: stopped")
+}
+
 // Register 注册本进程服务：登记本地表、注入响应发送、写发现表、启动 dispatch 协程。
 func (r *Router) Register(svc *service.Service, world int64) error {
 	r.mu.Lock()
 	r.local[svc.ID()] = svc
+	r.order = append(r.order, svc)
 	r.mu.Unlock()
 
 	// 响应信封统一经 router 投递回调用方。

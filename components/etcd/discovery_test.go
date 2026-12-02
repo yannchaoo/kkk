@@ -1,0 +1,101 @@
+package etcd
+
+import (
+	"net/url"
+	"testing"
+	"time"
+
+	"go.etcd.io/etcd/server/v3/embed"
+	clientv3 "go.etcd.io/etcd/client/v3"
+
+	"github.com/kkk/gameserver/framework/discovery"
+)
+
+const (
+	testClientURL = "http://127.0.0.1:23791"
+	testPeerURL   = "http://127.0.0.1:23792"
+)
+
+// startEmbedded 启动单节点嵌入式 etcd（真实服务）。
+func startEmbedded(t *testing.T) (*embed.Etcd, *clientv3.Client) {
+	t.Helper()
+	cfg := embed.NewConfig()
+	cfg.Dir = t.TempDir()
+	cfg.LogLevel = "error"
+	cu, _ := url.Parse(testClientURL)
+	pu, _ := url.Parse(testPeerURL)
+	cfg.ListenClientUrls = []url.URL{*cu}
+	cfg.AdvertiseClientUrls = []url.URL{*cu}
+	cfg.ListenPeerUrls = []url.URL{*pu}
+	cfg.AdvertisePeerUrls = []url.URL{*pu}
+	cfg.InitialCluster = cfg.InitialClusterFromName(cfg.Name)
+
+	e, err := embed.StartEtcd(cfg)
+	if err != nil {
+		t.Fatalf("start etcd: %v", err)
+	}
+	select {
+	case <-e.Server.ReadyNotify():
+	case <-time.After(15 * time.Second):
+		e.Close()
+		t.Fatal("etcd not ready")
+	}
+
+	cli, err := clientv3.New(clientv3.Config{Endpoints: []string{testClientURL}})
+	if err != nil {
+		e.Close()
+		t.Fatalf("client: %v", err)
+	}
+	return e, cli
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("condition not met in time")
+}
+
+// TestDiscoveryEtcd 验证真实 etcd 上的注册/查询/撞号 fail-fast/注销。
+func TestDiscoveryEtcd(t *testing.T) {
+	e, cli := startEmbedded(t)
+	defer e.Close()
+	defer cli.Close()
+
+	d, err := NewDiscovery(cli)
+	if err != nil {
+		t.Fatalf("new discovery: %v", err)
+	}
+	defer d.Close()
+
+	info := discovery.Info{ID: 1001, Name: "game", Addr: "127.0.0.1:9001", World: 1, State: discovery.StateOnline}
+	if err := d.Register(info); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	got, ok := d.Get(1001)
+	if !ok || got.Addr != "127.0.0.1:9001" || got.World != 1 {
+		t.Fatalf("get after register: %+v ok=%v", got, ok)
+	}
+
+	// 撞号 fail-fast（事务占位）。
+	if err := d.Register(info); err == nil {
+		t.Fatal("want duplicate service_id error")
+	}
+
+	// 按 world 查询。
+	if ws := d.ListWorld(1); len(ws) != 1 {
+		t.Fatalf("ListWorld(1) want 1, got %d", len(ws))
+	}
+
+	// 注销后本地表移除。
+	if err := d.Deregister(1001); err != nil {
+		t.Fatalf("deregister: %v", err)
+	}
+	waitFor(t, func() bool { _, ok := d.Get(1001); return !ok })
+}
