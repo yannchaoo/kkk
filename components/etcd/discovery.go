@@ -173,6 +173,19 @@ func (d *Discovery) List() []discovery.Info {
 	return out
 }
 
+// ListWorld 返回指定 world 的实例快照。
+func (d *Discovery) ListWorld(world int64) []discovery.Info {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var out []discovery.Info
+	for _, info := range d.local {
+		if info.World == world {
+			out = append(out, info)
+		}
+	}
+	return out
+}
+
 // Close 停止 watch。
 func (d *Discovery) Close() {
 	if d.cancel != nil {

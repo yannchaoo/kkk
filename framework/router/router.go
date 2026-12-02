@@ -31,6 +31,8 @@ type Router struct {
 	replyHandler func(*service.Message)
 	// invokerBinder 由 RPC 层注入，Register 服务时按 service_id 绑定调用器。
 	invokerBinder func(uint64) service.Invoker
+	// broadcastHandler 由 broadcast 层注入，处理收到的跨进程广播（DstID=0）。
+	broadcastHandler func(*envelope.Envelope)
 }
 
 // New 创建路由器并绑定 transport 收包回调。
@@ -49,11 +51,17 @@ func New(selfID uint64, selfAddr string, disc discovery.Discovery, trans transpo
 // SelfID 返回本进程服务 ID（调用方自己的 service_id）。
 func (r *Router) SelfID() uint64 { return r.selfID }
 
+// SelfAddr 返回本进程 transport 监听地址。
+func (r *Router) SelfAddr() string { return r.selfAddr }
+
 // SetReplyHandler 注入响应处理函数（由 RPC 层调用，注册服务时转发）。
 func (r *Router) SetReplyHandler(fn func(*service.Message)) { r.replyHandler = fn }
 
 // SetInvokerBinder 注入调用器绑定函数（由 RPC 层调用，注册服务时按 service_id 绑定）。
 func (r *Router) SetInvokerBinder(fn func(uint64) service.Invoker) { r.invokerBinder = fn }
+
+// SetBroadcastHandler 注入跨进程广播处理函数（由 broadcast 层调用）。
+func (r *Router) SetBroadcastHandler(fn func(*envelope.Envelope)) { r.broadcastHandler = fn }
 
 // Start 启动 transport 监听。
 func (r *Router) Start() error {
@@ -102,6 +110,20 @@ func (r *Router) Deliver(env *envelope.Envelope) error {
 	return r.trans.Send(info.Addr, env)
 }
 
+// Broadcast 跨进程广播：向所有其他进程 addr 各发一条（消息量 = 进程数，按 addr 去重）。
+func (r *Router) Broadcast(env *envelope.Envelope) {
+	seen := map[string]struct{}{r.selfAddr: {}}
+	for _, info := range r.disc.List() {
+		if _, ok := seen[info.Addr]; ok {
+			continue
+		}
+		seen[info.Addr] = struct{}{}
+		if err := r.trans.Send(info.Addr, env); err != nil {
+			log.Warn.Printf("broadcast channel=%s send to %s failed: %v", env.Channel, info.Addr, err)
+		}
+	}
+}
+
 // deliverReply 注入给 Service 的响应发送函数。
 func (r *Router) deliverReply(resp *envelope.Envelope) {
 	if err := r.Deliver(resp); err != nil {
@@ -109,8 +131,14 @@ func (r *Router) deliverReply(resp *envelope.Envelope) {
 	}
 }
 
-// onTransportMessage 收到跨进程 Envelope 时，投递到本进程对应服务。
+// onTransportMessage 收到跨进程 Envelope 时：广播走 broadcastHandler，其余按 DstID 投递。
 func (r *Router) onTransportMessage(env *envelope.Envelope) {
+	if env.Kind == envelope.KindBroadcast && env.DstID == 0 {
+		if r.broadcastHandler != nil {
+			r.broadcastHandler(env)
+		}
+		return
+	}
 	if err := r.Deliver(env); err != nil {
 		log.Error.Printf("deliver incoming msg to %d failed: %v", env.DstID, err)
 	}

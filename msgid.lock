@@ -3,3 +3,5 @@
 2 game.bag.DropItem
 3 game.user.Login
 4 game.user.Logout
+5 cross.room.EnterRoom
+6 cross.room.Settle

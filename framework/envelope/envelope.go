@@ -30,6 +30,7 @@ const (
 // 用于在进程内/跨进程区分 Call/Reply/Send，属于实现细节而非业务协议。
 type Envelope struct {
 	Kind      Kind   // 消息行为语义
+	Channel   string // 广播频道名（仅 KindBroadcast 使用）
 	SrcID     uint64 // 来源服务实例 ID
 	DstID     uint64 // 目标服务实例 ID（广播为 0）
 	Route     int32  // 消息号 / 方法号

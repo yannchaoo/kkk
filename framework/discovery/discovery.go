@@ -37,6 +37,8 @@ type Discovery interface {
 	Get(id uint64) (Info, bool)
 	// List 返回全部服务实例快照。
 	List() []Info
+	// ListWorld 返回指定 world 的服务实例（跨服发现用）。
+	ListWorld(world int64) []Info
 }
 
 // Memory 内存实现，适用于单进程 all-in-one 或开发环境。
@@ -81,6 +83,19 @@ func (d *Memory) List() []Info {
 	out := make([]Info, 0, len(d.m))
 	for _, info := range d.m {
 		out = append(out, info)
+	}
+	return out
+}
+
+// ListWorld 返回指定 world 的实例快照。
+func (d *Memory) ListWorld(world int64) []Info {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var out []Info
+	for _, info := range d.m {
+		if info.World == world {
+			out = append(out, info)
+		}
 	}
 	return out
 }
