@@ -104,6 +104,7 @@ go test ./...
   - mongo WAL：`wal.Mongo` 以 `_id=op_id` 天然幂等去重，`MarkApplied` 更新 status，`Pending/PendingByUID` 按 at 升序扫描 init 流水，自动建对账索引；E11000 转 ErrDuplicate。
   - config 组件：`config.Load` 解析 node.yaml（process/worlds/services/etcd/mongo/redis/gametab），启动期校验 service_id 全局唯一（撞号 fail-fast）；示例见 `etc/node.yaml`。
   - 真实依赖集成测试：redis 用 miniredis（真实 Redis 协议，连接/读写/分布式锁）、discovery 用**嵌入式 etcd**（真实 lease/watch/撞号 fail-fast/注销）均通过。
-- **配置驱动（已完成）**：`framework/app` 读 node.yaml 装配整套应用——按 `components` 加载组件、按 `worlds/services` 调用业务注册的 `Spawn` 工厂创建并注册服务、统一启动/优雅停机；`cmd/server` 与 `cmd/gate-demo` 已改为配置驱动（服务列表/ID/参数全部来自 `etc/node.yaml`）。
+- **配置驱动（已完成）**：`framework/app` 读 node.yaml 装配整套应用——按 `components` 加载并启动组件、按 `worlds/services` 调用业务注册的 `Spawn` 工厂创建并注册服务、统一启动/优雅停机；`cmd/server` 与 `cmd/gate-demo` 已改为配置驱动（服务列表/ID/参数全部来自 `etc/node.yaml`）。
+- **etcd 发现自动接线（已完成）**：`app.Run` 在无显式传入 `Discovery` 时，若 `components` 含 `etcd` 则用 etcd 组件 client 自动构造 `etcd.Discovery`（先启动组件 → 再建 router），否则回退内存实现；`App.Discovery()` 暴露当前实现，停机时按序关闭自建发现。已用嵌入式 etcd 集成测试验证服务写入 `/serviceids/`。
 
 > 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。

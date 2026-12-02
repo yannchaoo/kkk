@@ -7,6 +7,7 @@ package app
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/kkk/gameserver/components/etcd"
 	"github.com/kkk/gameserver/components/gametab"
@@ -31,7 +32,7 @@ type Spawn func(cfg *config.ServiceConfig, world *config.WorldConfig, a *App) (*
 type Options struct {
 	ConfigPath string
 	Spawn      map[string]Spawn
-	// Discovery 为 nil 时用内存实现；也可传入基于 etcd 的实现。
+	// Discovery 为 nil 时：配置含 etcd 组件则用 etcd 发现，否则用内存实现。
 	Discovery discovery.Discovery
 	// Transport 为 nil 时用 gRPC。
 	Transport transport.Transport
@@ -47,8 +48,10 @@ type App struct {
 	RPC       *rpc.Manager
 	Broadcast *broadcast.Broadcaster
 
-	services []*service.Service
-	extras   map[string]any
+	disc      discovery.Discovery
+	discOwned bool // discovery 由 app 创建（需负责关闭）
+	services  []*service.Service
+	extras    map[string]any
 }
 
 // Run 装配并启动应用。
@@ -58,28 +61,46 @@ func Run(opts Options) (*App, error) {
 		return nil, fmt.Errorf("app: load config: %w", err)
 	}
 
-	// 1. 基础设施组件。
+	// 1. 基础设施组件：先 Init + Start，让 etcd client 就绪。
 	cont := container.New()
+	var etcdComp *etcd.Etcd
 	if !opts.SkipInfra {
-		if err := loadComponents(cfg, cont); err != nil {
+		etcdComp, err = loadComponents(cfg, cont)
+		if err != nil {
 			return nil, err
 		}
 		if err := cont.Init(); err != nil {
 			return nil, fmt.Errorf("app: init components: %w", err)
 		}
+		if err := cont.Start(); err != nil {
+			return nil, fmt.Errorf("app: start components: %w", err)
+		}
 	}
 
-	// 2. 发现与传输。
+	// 2. 服务发现：显式传入优先；否则含 etcd 则用 etcd，否则内存。
 	disc := opts.Discovery
+	discOwned := false
 	if disc == nil {
-		disc = discovery.NewMemory()
+		if etcdComp != nil && etcdComp.Client() != nil {
+			d, err := etcd.NewDiscovery(etcdComp.Client())
+			if err != nil {
+				_ = cont.Stop()
+				return nil, fmt.Errorf("app: etcd discovery: %w", err)
+			}
+			disc = d
+		} else {
+			disc = discovery.NewMemory()
+		}
+		discOwned = true
 	}
+
+	// 3. 传输。
 	trans := opts.Transport
 	if trans == nil {
 		trans = transport.NewGRPC()
 	}
 
-	// 3. 路由 / 调用 / 广播。
+	// 4. 路由 / 调用 / 广播。
 	r := router.New(cfg.Process.ID, cfg.Process.GRPCAddr, disc, trans)
 	mgr := rpc.NewManager(r)
 	bc := broadcast.New(r)
@@ -90,10 +111,12 @@ func Run(opts Options) (*App, error) {
 		Router:    r,
 		RPC:       mgr,
 		Broadcast: bc,
+		disc:      disc,
+		discOwned: discOwned,
 		extras:    make(map[string]any),
 	}
 
-	// 4. 按配置创建并注册服务。
+	// 5. 按配置创建并注册服务。
 	for wi := range cfg.Worlds {
 		w := &cfg.Worlds[wi]
 		for si := range w.Services {
@@ -105,9 +128,11 @@ func Run(opts Options) (*App, error) {
 			}
 			svc, extra, err := spawn(sc, w, a)
 			if err != nil {
+				a.rollback()
 				return nil, fmt.Errorf("app: spawn %q: %w", sc.Name, err)
 			}
 			if err := r.Register(svc, w.ID); err != nil {
+				a.rollback()
 				return nil, fmt.Errorf("app: register %q: %w", sc.Name, err)
 			}
 			a.services = append(a.services, svc)
@@ -117,52 +142,91 @@ func Run(opts Options) (*App, error) {
 		}
 	}
 
-	// 5. 启动组件与传输。
-	if err := cont.Start(); err != nil {
-		return nil, fmt.Errorf("app: start components: %w", err)
-	}
+	// 6. 启动路由（transport 监听）。
 	if err := r.Start(); err != nil {
+		a.rollback()
 		return nil, fmt.Errorf("app: start router: %w", err)
 	}
 
-	log.Info.Printf("app: %q started (%d services)", cfg.Process.Name, len(a.services))
+	log.Info.Printf("app: %q started (%d services, discovery=%T)", cfg.Process.Name, len(a.services), disc)
 	return a, nil
 }
 
 // Extra 返回某服务的额外对象（Spawn 的第二返回值）。
 func (a *App) Extra(name string) any { return a.extras[name] }
 
-// Stop 优雅停机：先停路由（注销发现 + 逆序停服务 + 关传输），再停组件。
+// Discovery 返回当前使用的服务发现实现。
+func (a *App) Discovery() discovery.Discovery { return a.disc }
+
+// Stop 优雅停机：先停路由（注销发现 + 逆序停服务 + 关传输）→ 关闭自建发现 → 停组件。
 // 业务侧若有额外资源（如 gate 的 network server），应在调用本方法前先停。
 func (a *App) Stop() {
 	a.Router.Stop()
+	if a.discOwned {
+		if c, ok := a.disc.(interface{ Close() error }); ok {
+			if err := c.Close(); err != nil {
+				log.Warn.Printf("app: close discovery: %v", err)
+			}
+		}
+	}
 	if err := a.Container.Stop(); err != nil {
 		log.Error.Printf("app: stop components: %v", err)
 	}
 	log.Info.Printf("app: stopped")
 }
 
+// rollback 装配中途失败时的回滚。
+func (a *App) rollback() {
+	if a.discOwned {
+		if c, ok := a.disc.(interface{ Close() error }); ok {
+			_ = c.Close()
+		}
+	}
+	_ = a.Container.Stop()
+}
+
 // loadComponents 按配置声明加载真实基础设施组件（log 无需实例，跳过）。
-func loadComponents(cfg *config.NodeConfig, cont *container.Container) error {
+// 返回 etcd 组件（若有），供构造 etcd 服务发现。
+func loadComponents(cfg *config.NodeConfig, cont *container.Container) (*etcd.Etcd, error) {
+	var etcdComp *etcd.Etcd
 	for _, name := range cfg.Components {
-		var err error
 		switch name {
 		case "log":
 			// 无组件实例
 		case "mongo":
-			err = cont.Add(mongo.New(cfg.Mongo.URI, cfg.Mongo.Database))
+			if err := cont.Add(mongo.New(cfg.Mongo.URI, cfg.Mongo.Database)); err != nil {
+				return nil, fmt.Errorf("app: add mongo: %w", err)
+			}
 		case "redis":
-			err = cont.Add(redis.New(cfg.Redis.Addr, cfg.Redis.Password, cfg.Redis.DB))
+			if err := cont.Add(redis.New(cfg.Redis.Addr, cfg.Redis.Password, cfg.Redis.DB)); err != nil {
+				return nil, fmt.Errorf("app: add redis: %w", err)
+			}
 		case "etcd":
-			err = cont.Add(etcd.New(cfg.Etcd.Endpoints))
+			etcdComp = etcd.New(cfg.Etcd.Endpoints)
+			if d := parseDuration(cfg.Etcd.DialTimeout); d > 0 {
+				etcdComp.DialTimeout = d
+			}
+			if err := cont.Add(etcdComp); err != nil {
+				return nil, fmt.Errorf("app: add etcd: %w", err)
+			}
 		case "gametab":
-			err = cont.Add(gametab.New(cfg.Gametab.Dir, nil))
+			if err := cont.Add(gametab.New(cfg.Gametab.Dir, nil)); err != nil {
+				return nil, fmt.Errorf("app: add gametab: %w", err)
+			}
 		default:
-			return fmt.Errorf("app: unknown component %q", name)
-		}
-		if err != nil {
-			return fmt.Errorf("app: add component %q: %w", name, err)
+			return nil, fmt.Errorf("app: unknown component %q", name)
 		}
 	}
-	return nil
+	return etcdComp, nil
+}
+
+func parseDuration(s string) time.Duration {
+	if s == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0
+	}
+	return d
 }
