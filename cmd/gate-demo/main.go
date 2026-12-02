@@ -1,76 +1,86 @@
-// Command gate-demo 演示 M3 接入层全链路（all-in-one 单进程）：
+// Command gate-demo 演示 M3 接入层全链路（配置驱动，读 etc/node.yaml）：
 // 客户端连接 gate → 登录 → 业务请求 → 断线 → 重连补发 → 顶号。
 package main
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
+	"github.com/kkk/gameserver/framework/app"
+	"github.com/kkk/gameserver/framework/config"
 	"github.com/kkk/gameserver/framework/discovery"
 	"github.com/kkk/gameserver/framework/log"
-	"github.com/kkk/gameserver/framework/router"
-	"github.com/kkk/gameserver/framework/rpc"
 	"github.com/kkk/gameserver/framework/service"
-	"github.com/kkk/gameserver/framework/transport"
 	"github.com/kkk/gameserver/services/gate"
 	"github.com/kkk/gameserver/services/game/gen"
 	"github.com/kkk/gameserver/services/game/modules/bag"
 	"github.com/kkk/gameserver/services/game/modules/user"
 )
 
-const (
-	gateID uint64 = 1000001
-	gameID uint64 = 1000002
-
-	gateAddr = "127.0.0.1:7001"
-	grpcAddr = "127.0.0.1:19001"
-)
+var secret = []byte("demo-secret")
 
 func main() {
-	secret := []byte("demo-secret")
-
-	disc := discovery.NewMemory()
-	trans := transport.NewGRPC()
-	r := router.New(gameID, grpcAddr, disc, trans)
-	_ = rpc.NewManager(r)
-
-	// game 服务：注册 bag + user 模块（rpcgen 生成的注册胶水）。
-	gameSvc := service.NewService("game", gameID)
-	gen.RegisterGame(gameSvc, bag.NewBagModule(), user.NewUserModule(gameID, secret))
-	if err := r.Register(gameSvc, 1); err != nil {
-		fatal(err)
-	}
-
-	// gate 接入服务。
-	g := gate.New(gate.Config{
-		GateID:      gateID,
-		GameID:      gameID,
-		Addr:        gateAddr,
-		SessionTTL:  120 * time.Second,
-		CallTimeout: 3 * time.Second,
+	// 配置驱动装配：服务列表、service_id、mailbox_size、session_ttl、监听地址全部来自 node.yaml。
+	a, err := app.Run(app.Options{
+		ConfigPath: "etc/node.yaml",
+		Discovery:  discovery.NewMemory(), // demo 用内存发现（不连真实 etcd）
+		SkipInfra:  true,                  // demo 不连真实 mongo/redis/etcd
+		Spawn: map[string]app.Spawn{
+			"game": spawnGame,
+			"gate": spawnGate,
+		},
 	})
-	if err := r.Register(g.Service(), 1); err != nil {
-		fatal(err)
+	if err != nil {
+		log.Error.Printf("%v", err)
+		return
 	}
 
-	if err := r.Start(); err != nil {
-		fatal(err)
-	}
+	g := a.Extra("gate").(*gate.Gate)
 	if err := g.Start(); err != nil {
-		fatal(err)
+		log.Error.Printf("gate start: %v", err)
+		a.Stop()
+		return
 	}
 	time.Sleep(100 * time.Millisecond)
 
-	runDemo()
+	gateCfg, _, _ := a.Cfg.FindService("gate")
+	addr := strings.Replace(gateCfg.Listen["tcp"], "0.0.0.0", "127.0.0.1", 1)
 
-	// 优雅关闭：先停接入层（排空会话），再停 router（注销发现 + 停服务 + 关传输）。
+	runDemo(addr)
+
+	// 优雅关闭：先停接入层（排空会话），再停 app（注销发现 + 停服务 + 关传输 + 停组件）。
 	_ = g.Stop()
-	r.Stop()
+	a.Stop()
 	log.Info.Printf("gate-demo finished")
 }
 
-func runDemo() {
+// spawnGame 根据配置创建 game 服务。
+func spawnGame(cfg *config.ServiceConfig, _ *config.WorldConfig, _ *app.App) (*service.Service, any, error) {
+	svc := service.NewService(cfg.Name, cfg.ID, service.WithMailboxSize(mailboxSize(cfg.MailboxSize)))
+	gen.RegisterGame(svc, bag.NewBagModule(), user.NewUserModule(cfg.ID, secret))
+	return svc, nil, nil
+}
+
+// spawnGate 根据配置创建 gate 服务；返回 *gate.Gate 供外部 Start/Stop。
+func spawnGate(cfg *config.ServiceConfig, _ *config.WorldConfig, a *app.App) (*service.Service, any, error) {
+	gameCfg, _, ok := a.Cfg.FindService("game")
+	if !ok {
+		return nil, nil, fmt.Errorf("app: game service not configured")
+	}
+	g := gate.New(gate.Config{
+		GateID:      cfg.ID,
+		GameID:      gameCfg.ID,
+		Addr:        cfg.Listen["tcp"],
+		SessionTTL:  parseDuration(cfg.SessionTTL, 120*time.Second),
+		CallTimeout: 3 * time.Second,
+	})
+	return g.Service(), g, nil
+}
+
+func runDemo(addr string) {
 	// 1. 登录
-	c := newClient(gateAddr)
+	c := newClient(addr)
 	defer c.close()
 	loginResp := c.login("alice", "pw", 0, "", 0)
 	log.Info.Printf("[demo] login ok: uid=%d", loginResp.Uid)
@@ -86,13 +96,13 @@ func runDemo() {
 	time.Sleep(150 * time.Millisecond)
 
 	// 4. 重连（带 uid + token + lastRecvSeq）
-	c2 := newClient(gateAddr)
+	c2 := newClient(addr)
 	defer c2.close()
 	loginResp2 := c2.login("alice", "pw", loginResp.Uid, loginResp.Token, lastSeq)
 	log.Info.Printf("[demo] reconnect ok: uid=%d reconnect=%v", loginResp2.Uid, loginResp2.Reconnect)
 
 	// 5. 顶号：另一连接用同账号登录，c2 应被踢。
-	c3 := newClient(gateAddr)
+	c3 := newClient(addr)
 	defer c3.close()
 	loginResp3 := c3.login("alice", "pw", 0, "", 0)
 	log.Info.Printf("[demo] new login from other conn: uid=%d", loginResp3.Uid)
@@ -104,6 +114,20 @@ func runDemo() {
 	}
 }
 
-func fatal(err error) {
-	log.Error.Printf("%v", err)
+func mailboxSize(n int) int {
+	if n <= 0 {
+		return service.DefaultMailboxSize
+	}
+	return n
+}
+
+func parseDuration(s string, def time.Duration) time.Duration {
+	if s == "" {
+		return def
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return def
+	}
+	return d
 }

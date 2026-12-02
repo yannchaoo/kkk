@@ -1,5 +1,6 @@
 process:
   name: node-1
+  id: 1000000
   grpc_addr: 0.0.0.0:9001
 
 components: [log, mongo, redis, etcd, gametab]

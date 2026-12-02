@@ -23,6 +23,7 @@ framework/     # 框架层
     mongostore/#     基于 mongo 的 Repository 实现
   wal/         #   操作流水 + 幂等重放 + 对账修复（Memory / Mongo）
   config/      #   node.yaml 节点配置解析与校验
+  app/         #   配置驱动装配（读配置 → 组件 → 服务 → 路由 → 优雅停机）
   log/         #   统一日志出口（标准库，后续换 zap）
 components/    # 基础设施组件
   mongo/       #   主存储（mongo-driver 封装）
@@ -55,6 +56,8 @@ go run ./cmd/gate-demo   # 接入层全链路（登录 / 业务 / 断线重连 /
 go run ./cmd/m4-demo     # 业务层实体 + WAL 对账
 go run ./cmd/cross-demo  # 跨服：跨进程 Call / 结算回传 / 跨进程广播
 ```
+
+`cmd/server` 与 `cmd/gate-demo` 为**配置驱动**：读取 `etc/node.yaml` 决定服务列表、service_id、mailbox_size、session_ttl、监听地址，通过 `framework/app` 装配（组件 → 服务 → 路由），业务只需为每个服务名注册一个 `Spawn` 工厂。demo 用 `SkipInfra` + 内存发现，不连真实 mongo/redis/etcd。
 
 `cmd/server` 演示三条链路：跨服务 Call/Reply、handler 内发起调用（`ctx.Invoke().Call`）、频道广播 fanout。
 `cmd/gate-demo` 演示真实 TCP 客户端连 gate：登录 → 查背包 → 断线 → 重连补发 → 顶号踢旧。
@@ -101,5 +104,6 @@ go test ./...
   - mongo WAL：`wal.Mongo` 以 `_id=op_id` 天然幂等去重，`MarkApplied` 更新 status，`Pending/PendingByUID` 按 at 升序扫描 init 流水，自动建对账索引；E11000 转 ErrDuplicate。
   - config 组件：`config.Load` 解析 node.yaml（process/worlds/services/etcd/mongo/redis/gametab），启动期校验 service_id 全局唯一（撞号 fail-fast）；示例见 `etc/node.yaml`。
   - 真实依赖集成测试：redis 用 miniredis（真实 Redis 协议，连接/读写/分布式锁）、discovery 用**嵌入式 etcd**（真实 lease/watch/撞号 fail-fast/注销）均通过。
+- **配置驱动（已完成）**：`framework/app` 读 node.yaml 装配整套应用——按 `components` 加载组件、按 `worlds/services` 调用业务注册的 `Spawn` 工厂创建并注册服务、统一启动/优雅停机；`cmd/server` 与 `cmd/gate-demo` 已改为配置驱动（服务列表/ID/参数全部来自 `etc/node.yaml`）。
 
 > 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。

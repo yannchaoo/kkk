@@ -22,7 +22,8 @@ type NodeConfig struct {
 // ProcessConfig 进程级配置。
 type ProcessConfig struct {
 	Name     string `yaml:"name"`
-	GRPCAddr string `yaml:"grpc_addr"`
+	ID       uint64 `yaml:"id"`        // 进程代表 ID（router selfID）
+	GRPCAddr string `yaml:"grpc_addr"` // 跨进程 gRPC 监听地址
 }
 
 // WorldConfig 一个 world 的服务编排。
