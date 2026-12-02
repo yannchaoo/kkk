@@ -137,6 +137,42 @@ func (x *Envelope) GetTraceId() uint64 {
 	return 0
 }
 
+type Empty struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Empty) Reset() {
+	*x = Empty{}
+	mi := &file_envelope_envelope_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Empty) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Empty) ProtoMessage() {}
+
+func (x *Empty) ProtoReflect() protoreflect.Message {
+	mi := &file_envelope_envelope_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Empty.ProtoReflect.Descriptor instead.
+func (*Empty) Descriptor() ([]byte, []int) {
+	return file_envelope_envelope_proto_rawDescGZIP(), []int{1}
+}
+
 var File_envelope_envelope_proto protoreflect.FileDescriptor
 
 const file_envelope_envelope_proto_rawDesc = "" +
@@ -154,7 +190,11 @@ const file_envelope_envelope_proto_rawDesc = "" +
 	"\n" +
 	"reply_code\x18\t \x01(\x05R\treplyCode\x12\x19\n" +
 	"\btrace_id\x18\n" +
-	" \x01(\x04R\atraceIdB3Z1github.com/kkk/gameserver/gen/envelope;envelopepbb\x06proto3"
+	" \x01(\x04R\atraceId\"\a\n" +
+	"\x05Empty2k\n" +
+	"\tTransport\x121\n" +
+	"\aDeliver\x12\x12.internal.Envelope\x1a\x12.internal.Envelope\x12+\n" +
+	"\x04Push\x12\x12.internal.Envelope\x1a\x0f.internal.EmptyB3Z1github.com/kkk/gameserver/gen/envelope;envelopepbb\x06proto3"
 
 var (
 	file_envelope_envelope_proto_rawDescOnce sync.Once
@@ -168,13 +208,18 @@ func file_envelope_envelope_proto_rawDescGZIP() []byte {
 	return file_envelope_envelope_proto_rawDescData
 }
 
-var file_envelope_envelope_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
+var file_envelope_envelope_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_envelope_envelope_proto_goTypes = []any{
 	(*Envelope)(nil), // 0: internal.Envelope
+	(*Empty)(nil),    // 1: internal.Empty
 }
 var file_envelope_envelope_proto_depIdxs = []int32{
-	0, // [0:0] is the sub-list for method output_type
-	0, // [0:0] is the sub-list for method input_type
+	0, // 0: internal.Transport.Deliver:input_type -> internal.Envelope
+	0, // 1: internal.Transport.Push:input_type -> internal.Envelope
+	0, // 2: internal.Transport.Deliver:output_type -> internal.Envelope
+	1, // 3: internal.Transport.Push:output_type -> internal.Empty
+	2, // [2:4] is the sub-list for method output_type
+	0, // [0:2] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -191,9 +236,9 @@ func file_envelope_envelope_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_envelope_envelope_proto_rawDesc), len(file_envelope_envelope_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   1,
+			NumMessages:   2,
 			NumExtensions: 0,
-			NumServices:   0,
+			NumServices:   1,
 		},
 		GoTypes:           file_envelope_envelope_proto_goTypes,
 		DependencyIndexes: file_envelope_envelope_proto_depIdxs,

@@ -1,7 +1,8 @@
 // Command protogen 是 protobuf 代码生成器（无 protoc/buf 依赖）。
 //
 // 用 protocompile 解析 proto/ 下的 .proto，构造 CodeGeneratorRequest，
-// 调用 protoc-gen-go 插件生成 .pb.go 到 gen/。
+// 依次调用多个 protoc-gen-* 插件（默认 protoc-gen-go + protoc-gen-go-grpc），
+// 生成 .pb.go / _grpc.pb.go 到 gen/。
 //
 // 用法：go run ./tools/protogen -proto proto -out gen
 package main
@@ -26,6 +27,7 @@ import (
 func main() {
 	protoDir := flag.String("proto", "proto", "proto 根目录")
 	outDir := flag.String("out", "gen", "生成输出目录")
+	pluginsFlag := flag.String("plugins", "protoc-gen-go,protoc-gen-go-grpc", "逗号分隔的插件名")
 	flag.Parse()
 
 	protos, err := collectProtos(*protoDir)
@@ -36,7 +38,6 @@ func main() {
 		fatal(fmt.Errorf("no .proto found under %s", *protoDir))
 	}
 
-	// 编译 .proto -> FileDescriptorProto
 	compiler := protocompile.Compiler{
 		Resolver: &protocompile.SourceResolver{ImportPaths: []string{*protoDir}},
 	}
@@ -53,14 +54,25 @@ func main() {
 		req.ProtoFile = append(req.ProtoFile, protodesc.ToFileDescriptorProto(f))
 	}
 
-	// 调 protoc-gen-go
+	for _, plugin := range strings.Split(*pluginsFlag, ",") {
+		plugin = strings.TrimSpace(plugin)
+		if plugin == "" {
+			continue
+		}
+		if err := runPlugin(plugin, req, *outDir); err != nil {
+			fatal(err)
+		}
+	}
+}
+
+func runPlugin(name string, req *pluginpb.CodeGeneratorRequest, outDir string) error {
+	plugin, err := findPlugin(name)
+	if err != nil {
+		return err
+	}
 	in, err := proto.Marshal(req)
 	if err != nil {
-		fatal(err)
-	}
-	plugin, err := findPlugin()
-	if err != nil {
-		fatal(err)
+		return err
 	}
 	cmd := exec.Command(plugin)
 	cmd.Stdin = bytes.NewReader(in)
@@ -68,27 +80,26 @@ func main() {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		fatal(fmt.Errorf("protoc-gen-go: %v: %s", err, stderr.String()))
+		return fmt.Errorf("%s: %v: %s", name, err, stderr.String())
 	}
-
 	var resp pluginpb.CodeGeneratorResponse
 	if err := proto.Unmarshal(out, &resp); err != nil {
-		fatal(fmt.Errorf("decode response: %w", err))
+		return fmt.Errorf("decode response from %s: %w", name, err)
 	}
 	if resp.Error != nil {
-		fatal(fmt.Errorf("plugin error: %s", resp.GetError()))
+		return fmt.Errorf("%s error: %s", name, resp.GetError())
 	}
-
 	for _, f := range resp.File {
-		path := filepath.Join(*outDir, f.GetName())
+		path := filepath.Join(outDir, f.GetName())
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			fatal(err)
+			return err
 		}
 		if err := os.WriteFile(path, []byte(f.GetContent()), 0o644); err != nil {
-			fatal(err)
+			return err
 		}
-		fmt.Printf("generated %s\n", path)
+		fmt.Printf("[%s] generated %s\n", name, path)
 	}
+	return nil
 }
 
 func collectProtos(root string) ([]string, error) {
@@ -111,17 +122,16 @@ func collectProtos(root string) ([]string, error) {
 	return out, err
 }
 
-func findPlugin() (string, error) {
-	if p, err := exec.LookPath("protoc-gen-go"); err == nil {
+func findPlugin(name string) (string, error) {
+	if p, err := exec.LookPath(name); err == nil {
 		return p, nil
 	}
-	// 回退到 GOPATH/bin
 	home, _ := os.UserHomeDir()
-	candidate := filepath.Join(home, "go", "bin", "protoc-gen-go.exe")
+	candidate := filepath.Join(home, "go", "bin", name+".exe")
 	if _, err := os.Stat(candidate); err == nil {
 		return candidate, nil
 	}
-	return "", fmt.Errorf("protoc-gen-go not found in PATH or ~/go/bin")
+	return "", fmt.Errorf("%s not found in PATH or ~/go/bin", name)
 }
 
 func fatal(err error) {

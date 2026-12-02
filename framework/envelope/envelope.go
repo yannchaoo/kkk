@@ -51,9 +51,9 @@ const (
 	CodeNotFound     int32 = 404
 )
 
-// Encode 将信封 protobuf 编码为字节流（跨进程传输用）。
-func (e *Envelope) Encode() ([]byte, error) {
-	return proto.Marshal(&envelopepb.Envelope{
+// ToPB 转为 protobuf 信封（跨进程传输用）。
+func (e *Envelope) ToPB() *envelopepb.Envelope {
+	return &envelopepb.Envelope{
 		Kind:      uint32(e.Kind),
 		Channel:   e.Channel,
 		SrcId:     e.SrcID,
@@ -64,15 +64,11 @@ func (e *Envelope) Encode() ([]byte, error) {
 		Payload:   e.Payload,
 		ReplyCode: e.ReplyCode,
 		TraceId:   e.TraceID,
-	})
+	}
 }
 
-// DecodeEnvelope 从字节流 protobuf 解码出信封。
-func DecodeEnvelope(data []byte) (*Envelope, error) {
-	var pb envelopepb.Envelope
-	if err := proto.Unmarshal(data, &pb); err != nil {
-		return nil, err
-	}
+// FromPB 从 protobuf 信封还原。
+func FromPB(pb *envelopepb.Envelope) *Envelope {
 	return &Envelope{
 		Kind:      Kind(pb.Kind),
 		Channel:   pb.Channel,
@@ -84,5 +80,19 @@ func DecodeEnvelope(data []byte) (*Envelope, error) {
 		Payload:   pb.Payload,
 		ReplyCode: pb.ReplyCode,
 		TraceID:   pb.TraceId,
-	}, nil
+	}
+}
+
+// Encode 将信封 protobuf 编码为字节流（跨进程传输用）。
+func (e *Envelope) Encode() ([]byte, error) {
+	return proto.Marshal(e.ToPB())
+}
+
+// DecodeEnvelope 从字节流 protobuf 解码出信封。
+func DecodeEnvelope(data []byte) (*Envelope, error) {
+	var pb envelopepb.Envelope
+	if err := proto.Unmarshal(data, &pb); err != nil {
+		return nil, err
+	}
+	return FromPB(&pb), nil
 }

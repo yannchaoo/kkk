@@ -29,7 +29,7 @@ func main() {
 	secret := []byte("demo-secret")
 
 	disc := discovery.NewMemory()
-	trans := transport.NewTCP()
+	trans := transport.NewGRPC()
 	r := router.New(gameID, grpcAddr, disc, trans)
 	_ = rpc.NewManager(r)
 

@@ -34,7 +34,7 @@ const (
 
 func main() {
 	disc := discovery.NewMemory()
-	trans := transport.NewTCP()
+	trans := transport.NewGRPC()
 	r := router.New(idGame, "127.0.0.1:19001", disc, trans)
 	mgr := rpc.NewManager(r)
 	bc := broadcast.New(r)

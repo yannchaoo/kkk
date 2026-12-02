@@ -42,7 +42,7 @@ func main() {
 	disc := discovery.NewMemory()
 
 	// ===== 进程 A：本服 =====
-	transA := transport.NewTCP()
+	transA := transport.NewGRPC()
 	routerA := router.New(gameID, gameAddr, disc, transA)
 	mgrA := rpc.NewManager(routerA)
 	bcA := broadcast.New(routerA)
@@ -58,7 +58,7 @@ func main() {
 	players := player.NewManager(store.NewMemory(), wal.NewMemory())
 
 	// ===== 进程 B：跨服 =====
-	transB := transport.NewTCP()
+	transB := transport.NewGRPC()
 	routerB := router.New(roomID, roomAddr, disc, transB)
 	_ = rpc.NewManager(routerB)
 	bcB := broadcast.New(routerB)

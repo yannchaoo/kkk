@@ -17,7 +17,7 @@ func TestCrossProcessBroadcast(t *testing.T) {
 	disc := discovery.NewMemory()
 
 	// 进程 A
-	transA := transport.NewTCP()
+	transA := transport.NewGRPC()
 	routerA := router.New(1, "127.0.0.1:19301", disc, transA)
 	_ = rpc.NewManager(routerA)
 	svcA := service.NewService("a", 1)
@@ -30,7 +30,7 @@ func TestCrossProcessBroadcast(t *testing.T) {
 	bcA := broadcast.New(routerA)
 
 	// 进程 B
-	transB := transport.NewTCP()
+	transB := transport.NewGRPC()
 	routerB := router.New(2, "127.0.0.1:19302", disc, transB)
 	_ = rpc.NewManager(routerB)
 	svcB := service.NewService("b", 2)
@@ -66,7 +66,7 @@ func TestCrossProcessBroadcast(t *testing.T) {
 
 // TestLocalFanout 验证本进程 fanout（不依赖跨进程）。
 func TestLocalFanout(t *testing.T) {
-	r := router.New(1, "", discovery.NewMemory(), transport.NewTCP())
+	r := router.New(1, "", discovery.NewMemory(), transport.NewGRPC())
 	_ = rpc.NewManager(r)
 	svc := service.NewService("a", 1)
 	got := make(chan string, 1)

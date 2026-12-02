@@ -17,3 +17,14 @@ message Envelope {
   int32  reply_code = 9;
   uint64 trace_id   = 10;
 }
+
+// Empty 空响应（避免依赖 well-known types）。
+message Empty {}
+
+// Transport 跨进程传输服务（spec §5.1）。
+// Deliver 投递一个 Envelope（请求或响应），立即返回 ack；业务响应作为独立
+// Envelope 由对端反向 Deliver 送回。Push 用于纯单向投递（Send/广播）。
+service Transport {
+  rpc Deliver(Envelope) returns (Envelope);
+  rpc Push(Envelope) returns (Empty);
+}

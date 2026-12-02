@@ -9,7 +9,7 @@ framework/     # 框架层
   envelope/    #   统一消息信封 + 错误码
   service/     #   Actor 服务模型（mailbox + 单 dispatch 协程 + panic 隔离）
   router/      #   消息路由（本进程 channel 直投 / 跨进程 transport）
-  transport/   #   跨进程传输（TCP + protobuf 信封）
+  transport/   #   跨进程传输（gRPC：Deliver/Push + protobuf 信封；TCP 实现保留为备选）
   rpc/         #   业务侧异步调用 API（Call/Send + pending 配对 + 超时）
   discovery/   #   服务发现抽象 + 内存实现
   broadcast/   #   频道广播（本进程 fanout）
@@ -94,5 +94,6 @@ go test ./...
 - **M4 业务层（已完成）**：Entity + 轻充血组件 + 实体内事件总线；Repository 存储抽象（逐组件分表 + 内存/mongo 实现）；WAL 操作流水 + 幂等重放 + 对账修复；player 实体管理（加载/落库/AddGold 走 WAL）；cmd/m4-demo 验证崩溃对账幂等。
 - **M5 跨服与广播（已完成）**：Envelope.Channel + router 跨进程广播派发（DstID=0 经 broadcastHandler）；broadcast 跨进程（消息量=进程数，按 addr 去重，对端 fanout）；discovery.ListWorld 按 world 发现；跨服 room 服务（cross/gen）；cmd/cross-demo 双进程验证跨进程 Call、结算回传本服发奖、跨进程频道广播。
 - **protobuf 化（已完成）**：Envelope 与业务 DTO 全部改为 protobuf 编解码（替代 gob）；跨进程传输与 RPC stub 均用 `proto.Marshal/Unmarshal`；proto 定义在 `proto/`，pb 代码在 `gen/`，生成器为 `tools/protogen`（protocompile，无需 protoc）。
+- **gRPC 传输（已完成）**：`transport.GRPC` 基于 gRPC 运行时实现，Transport service 提供 Deliver/Push 两个方法；Deliver 投递 Envelope 后立即返回 ack，业务响应作为独立 Envelope 由对端反向 Deliver 送回（与框架"响应即消息"模型一致）；连接按地址复用（grpc.NewClient），demo 与跨进程广播测试均已切到 gRPC。TCP 实现保留为备选。
 
-> 说明：跨进程传输仍为标准库 TCP（长度包头 + protobuf 帧），未引入 gRPC 运行时；如需 gRPC，可在 transport 层新增实现，Envelope 的 protobuf 编码已就绪可直接复用。
+> 说明：Deliver 采用"消息管道"语义（投递 + ack，响应反向回传），而非同步等待业务响应——这与框架的异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。
