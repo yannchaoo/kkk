@@ -3,13 +3,12 @@
 package gen
 
 import (
-	"bytes"
-	"encoding/gob"
 	"fmt"
 	"time"
 
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/service"
+	"google.golang.org/protobuf/proto"
 	room "github.com/kkk/gameserver/services/cross/modules/room"
 )
 
@@ -82,16 +81,15 @@ func (c *CrossRoomClient) Settle(req *room.SettleReq, cb func(*room.SettleResp, 
 
 // ---- gob 编解码 helper ----
 
-func encode(v interface{}) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(v); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+func encode(m proto.Message) ([]byte, error) {
+	return proto.Marshal(m)
 }
 
-func decode(data []byte, v interface{}) error {
-	return gob.NewDecoder(bytes.NewReader(data)).Decode(v)
+func decode(data []byte, m proto.Message) error {
+	if len(data) == 0 {
+		return nil
+	}
+	return proto.Unmarshal(data, m)
 }
 
 func codeError(code int32) error {

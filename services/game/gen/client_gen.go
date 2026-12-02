@@ -3,13 +3,12 @@
 package gen
 
 import (
-	"bytes"
-	"encoding/gob"
 	"fmt"
 	"time"
 
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/service"
+	"google.golang.org/protobuf/proto"
 	bag "github.com/kkk/gameserver/services/game/modules/bag"
 	user "github.com/kkk/gameserver/services/game/modules/user"
 )
@@ -136,16 +135,15 @@ func (c *GameUserClient) Logout(req *user.LogoutReq, cb func(*user.LogoutResp, e
 
 // ---- gob 编解码 helper ----
 
-func encode(v interface{}) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(v); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+func encode(m proto.Message) ([]byte, error) {
+	return proto.Marshal(m)
 }
 
-func decode(data []byte, v interface{}) error {
-	return gob.NewDecoder(bytes.NewReader(data)).Decode(v)
+func decode(data []byte, m proto.Message) error {
+	if len(data) == 0 {
+		return nil
+	}
+	return proto.Unmarshal(data, m)
 }
 
 func codeError(code int32) error {

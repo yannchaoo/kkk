@@ -9,7 +9,7 @@ framework/     # 框架层
   envelope/    #   统一消息信封 + 错误码
   service/     #   Actor 服务模型（mailbox + 单 dispatch 协程 + panic 隔离）
   router/      #   消息路由（本进程 channel 直投 / 跨进程 transport）
-  transport/   #   跨进程传输（TCP+gob，接口对齐 gRPC 语义）
+  transport/   #   跨进程传输（TCP + protobuf 信封）
   rpc/         #   业务侧异步调用 API（Call/Send + pending 配对 + 超时）
   discovery/   #   服务发现抽象 + 内存实现
   broadcast/   #   频道广播（本进程 fanout）
@@ -29,7 +29,10 @@ components/    # 基础设施组件
   etcd/        #   服务发现（etcd 组件 + discovery 实现，lease 保活 + watch）
   gametab/     #   策划配置表（JSON + fsnotify 热更 + 原子切换）
 tools/         # 工具链
+  protogen/    #   proto → .pb.go 生成器（protocompile，无需 protoc/buf）
   rpcgen/      #   代码生成器（扫 api.go 导出接口 → 消息号 + stub + 注册胶水）
+proto/         # proto 定义（envelope / bag / user / room）
+gen/           # protobuf 生成代码（envelopepb / bagpb / userpb / roompb）
 services/      # 业务层
   gate/        #   gate 接入服务（连接/会话/token/seq 去重/补发/顶号）
   game/        #   game 服务（modules/bag + modules/user + player 实体 + gen 生成代码）
@@ -57,16 +60,25 @@ go run ./cmd/cross-demo  # 跨服：跨进程 Call / 结算回传 / 跨进程广
 `cmd/m4-demo` 演示实体加载、逐组件落库、WAL 一致性操作、崩溃后对账重放幂等。
 `cmd/cross-demo` 演示单进程内两个 router+transport 走真实 TCP：跨进程 Call、结算回传本服发奖、跨进程频道广播。
 
-## 代码生成（rpcgen）
+## 代码生成
 
-修改/新增 `services/{service}/modules/*/api.go` 后，重新生成：
+**1) proto → pb（protogen）**：修改 `proto/` 下的 .proto 后重新生成 pb：
+
+```bash
+go run ./tools/protogen -proto proto -out gen
+```
+
+生成 `gen/envelope`、`gen/bag`、`gen/user`、`gen/room`（包名 envelopepb/bagpb/userpb/roompb）。
+protogen 用 protocompile 直接驱动 protoc-gen-go，**无需 protoc 或 buf**。
+
+**2) api.go → rpc stub（rpcgen）**：修改/新增 `services/{service}/modules/*/api.go` 后：
 
 ```bash
 go run ./tools/rpcgen -root . -service game    # 生成 services/game/gen
 go run ./tools/rpcgen -root . -service cross   # 生成 services/cross/gen
 ```
 
-生成 `services/game/gen/` 下四个文件：消息号常量、调用方 stub、注册胶水、可读名映射。
+生成消息号常量、调用方 stub、注册胶水、可读名映射。业务 DTO 以 Go 类型别名引入 pb 类型（如 `type QueryItemReq = bagpb.QueryItemReq`），接口签名保持不变。
 
 ## 测试
 
@@ -81,5 +93,6 @@ go test ./...
 - **M3 接入层（已完成）**：network 连接抽象 + TCP 服务（长度包头 + 空闲超时）；客户端帧协议；gate 接入服务（上行转发 / 下行回写）；会话绑定（uid↔gate/game）；token 签发与校验（HMAC）；登录鉴权 + 顶号仲裁（重连带有效 token 不踢、顶号踢旧）；断线重连（会话保留 120s + seq 补发）；上行 seq 环形窗口去重。
 - **M4 业务层（已完成）**：Entity + 轻充血组件 + 实体内事件总线；Repository 存储抽象（逐组件分表 + 内存/mongo 实现）；WAL 操作流水 + 幂等重放 + 对账修复；player 实体管理（加载/落库/AddGold 走 WAL）；cmd/m4-demo 验证崩溃对账幂等。
 - **M5 跨服与广播（已完成）**：Envelope.Channel + router 跨进程广播派发（DstID=0 经 broadcastHandler）；broadcast 跨进程（消息量=进程数，按 addr 去重，对端 fanout）；discovery.ListWorld 按 world 发现；跨服 room 服务（cross/gen）；cmd/cross-demo 双进程验证跨进程 Call、结算回传本服发奖、跨进程频道广播。
+- **protobuf 化（已完成）**：Envelope 与业务 DTO 全部改为 protobuf 编解码（替代 gob）；跨进程传输与 RPC stub 均用 `proto.Marshal/Unmarshal`；proto 定义在 `proto/`，pb 代码在 `gen/`，生成器为 `tools/protogen`（protocompile，无需 protoc）。
 
-> 说明：因环境无 protoc，跨进程传输用标准库 TCP+gob 实现，接口对齐 gRPC 的 Deliver/Push 语义，待引入 protoc/buf 后提供 gRPC 实现无缝替换；rpcgen 生成的 stub 同样先以 gob 编解码，后续换 protobuf 后仅需改生成器与传输层。
+> 说明：跨进程传输仍为标准库 TCP（长度包头 + protobuf 帧），未引入 gRPC 运行时；如需 gRPC，可在 transport 层新增实现，Envelope 的 protobuf 编码已就绪可直接复用。

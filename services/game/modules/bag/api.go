@@ -1,33 +1,20 @@
-// Package bag 背包模块（示例，用于验证 rpcgen 代码生成）。
+// Package bag 背包模块（DTO 由 proto 生成，api.go 用类型别名引入）。
 package bag
 
-import "github.com/kkk/gameserver/framework/service"
+import (
+	"github.com/kkk/gameserver/framework/service"
+	bagpb "github.com/kkk/gameserver/gen/bag"
+)
 
-// QueryItemReq 查询道具请求。
-type QueryItemReq struct {
-	ItemID int64
-}
-
-// QueryItemResp 查询道具响应。
-type QueryItemResp struct {
-	ItemID int64
-	Count  int64
-}
-
-// DropItemReq 删除道具请求。
-type DropItemReq struct {
-	ItemID int64
-	Count  int64
-}
-
-// DropItemResp 删除道具响应。
-type DropItemResp struct {
-	ItemID int64
-	Remain int64
-}
+// DTO 由 proto 生成（gen/bag），此处以类型别名引入，保持接口签名稳定。
+type (
+	QueryItemReq  = bagpb.QueryItemReq
+	QueryItemResp = bagpb.QueryItemResp
+	DropItemReq   = bagpb.DropItemReq
+	DropItemResp  = bagpb.DropItemResp
+)
 
 // BagAPI 背包模块导出接口。
-// rpcgen 扫描本文件，将接口方法生成可远程调用产物。
 type BagAPI interface {
 	// QueryItem 查询道具数量。
 	QueryItem(ctx *service.Context, req *QueryItemReq) (*QueryItemResp, error)

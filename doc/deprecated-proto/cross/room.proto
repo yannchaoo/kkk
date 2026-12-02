@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package cross.room;
+
+option go_package = "github.com/kkk/gameserver/gen/roompb;roompb";
+
+message EnterRoomReq {
+  int64 uid      = 1;
+  bytes snapshot = 2;
+}
+
+message EnterRoomResp {
+  int64 room_id = 1;
+  bool  ok      = 2;
+}
+
+message SettleReq {
+  int64 uid   = 1;
+  int64 score = 2;
+}
+
+message SettleResp {
+  int64 reward = 1;
+}

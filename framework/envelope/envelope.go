@@ -6,8 +6,8 @@
 package envelope
 
 import (
-	"bytes"
-	"encoding/gob"
+	envelopepb "github.com/kkk/gameserver/gen/envelope"
+	"google.golang.org/protobuf/proto"
 )
 
 // Kind 标识消息在路由层的行为语义，对应设计文档 Transport 的 Deliver/Push 区分。
@@ -51,20 +51,38 @@ const (
 	CodeNotFound     int32 = 404
 )
 
-// Encode 将信封 gob 编码为字节流（跨进程传输用）。
+// Encode 将信封 protobuf 编码为字节流（跨进程传输用）。
 func (e *Envelope) Encode() ([]byte, error) {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(e); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return proto.Marshal(&envelopepb.Envelope{
+		Kind:      uint32(e.Kind),
+		Channel:   e.Channel,
+		SrcId:     e.SrcID,
+		DstId:     e.DstID,
+		Route:     e.Route,
+		Seq:       e.Seq,
+		Uid:       e.UID,
+		Payload:   e.Payload,
+		ReplyCode: e.ReplyCode,
+		TraceId:   e.TraceID,
+	})
 }
 
-// DecodeEnvelope 从字节流 gob 解码出信封。
+// DecodeEnvelope 从字节流 protobuf 解码出信封。
 func DecodeEnvelope(data []byte) (*Envelope, error) {
-	var e Envelope
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&e); err != nil {
+	var pb envelopepb.Envelope
+	if err := proto.Unmarshal(data, &pb); err != nil {
 		return nil, err
 	}
-	return &e, nil
+	return &Envelope{
+		Kind:      Kind(pb.Kind),
+		Channel:   pb.Channel,
+		SrcID:     pb.SrcId,
+		DstID:     pb.DstId,
+		Route:     pb.Route,
+		Seq:       pb.Seq,
+		UID:       pb.Uid,
+		Payload:   pb.Payload,
+		ReplyCode: pb.ReplyCode,
+		TraceID:   pb.TraceId,
+	}, nil
 }

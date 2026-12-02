@@ -4,6 +4,7 @@ package gen
 
 import (
 	"github.com/kkk/gameserver/framework/envelope"
+	"github.com/kkk/gameserver/framework/log"
 	"github.com/kkk/gameserver/framework/service"
 	bag "github.com/kkk/gameserver/services/game/modules/bag"
 	user "github.com/kkk/gameserver/services/game/modules/user"
@@ -14,6 +15,7 @@ func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 	s.RegisterHandler(RouteBagQueryItem, func(ctx *service.Context) {
 		var req bag.QueryItemReq
 		if err := decode(ctx.Env().Payload, &req); err != nil {
+			log.Warn.Printf("bag.QueryItem decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
@@ -32,6 +34,7 @@ func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 	s.RegisterHandler(RouteBagDropItem, func(ctx *service.Context) {
 		var req bag.DropItemReq
 		if err := decode(ctx.Env().Payload, &req); err != nil {
+			log.Warn.Printf("bag.DropItem decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
@@ -50,6 +53,7 @@ func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 	s.RegisterHandler(RouteUserLogin, func(ctx *service.Context) {
 		var req user.LoginReq
 		if err := decode(ctx.Env().Payload, &req); err != nil {
+			log.Warn.Printf("user.Login decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
@@ -68,6 +72,7 @@ func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 	s.RegisterHandler(RouteUserLogout, func(ctx *service.Context) {
 		var req user.LogoutReq
 		if err := decode(ctx.Env().Payload, &req); err != nil {
+			log.Warn.Printf("user.Logout decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}

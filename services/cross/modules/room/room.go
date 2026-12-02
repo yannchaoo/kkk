@@ -33,8 +33,8 @@ func (m *RoomModule) EnterRoom(ctx *service.Context, req *EnterRoomReq) (*EnterR
 		r = &roomState{id: roomID, players: make(map[int64]struct{})}
 		m.rooms[roomID] = r
 	}
-	r.players[req.UID] = struct{}{}
-	return &EnterRoomResp{RoomID: roomID, OK: true}, nil
+	r.players[req.Uid] = struct{}{}
+	return &EnterRoomResp{RoomId: roomID, Ok: true}, nil
 }
 
 // Settle 结算：分数折算奖励（真正的发奖由本服 game 以唯一写点落到 WAL）。

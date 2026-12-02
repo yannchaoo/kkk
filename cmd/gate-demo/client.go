@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"encoding/binary"
-	"encoding/gob"
 	"io"
 	"net"
 	"time"
@@ -13,6 +11,7 @@ import (
 	"github.com/kkk/gameserver/services/game/gen"
 	"github.com/kkk/gameserver/services/game/modules/bag"
 	"github.com/kkk/gameserver/services/game/modules/user"
+	"google.golang.org/protobuf/proto"
 )
 
 // client 测试客户端（raw TCP + 长度包头 + protocol.Frame）。
@@ -63,27 +62,27 @@ func (c *client) recv(timeout time.Duration) (int32, []byte) {
 	return code, payload
 }
 
-func (c *client) login(account, password string, uid int64, token string, lastRecvSeq int64) user.LoginResp {
-	req := user.LoginReq{Account: account, Password: password, UID: uid, Token: token, LastRecvSeq: lastRecvSeq}
-	c.send(gen.RouteUserLogin, encode(req))
+func (c *client) login(account, password string, uid int64, token string, lastRecvSeq int64) *user.LoginResp {
+	req := user.LoginReq{Account: account, Password: password, Uid: uid, Token: token, LastRecvSeq: lastRecvSeq}
+	c.send(gen.RouteUserLogin, encode(&req))
 	code, payload := c.recv(2 * time.Second)
 	if code != 0 {
 		panic("login failed")
 	}
 	var resp user.LoginResp
 	decode(payload, &resp)
-	return resp
+	return &resp
 }
 
-func (c *client) queryItem(itemID int64) bag.QueryItemResp {
-	c.send(gen.RouteBagQueryItem, encode(bag.QueryItemReq{ItemID: itemID}))
+func (c *client) queryItem(itemID int64) *bag.QueryItemResp {
+	c.send(gen.RouteBagQueryItem, encode(&bag.QueryItemReq{ItemId: itemID}))
 	code, payload := c.recv(2 * time.Second)
 	if code != 0 {
 		panic("query item failed")
 	}
 	var resp bag.QueryItemResp
 	decode(payload, &resp)
-	return resp
+	return &resp
 }
 
 // isClosed 检测连接是否已被服务端关闭。
@@ -106,16 +105,16 @@ func (c *client) close() {
 	}
 }
 
-func encode(v interface{}) []byte {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(v); err != nil {
+func encode(m proto.Message) []byte {
+	b, err := proto.Marshal(m)
+	if err != nil {
 		panic(err)
 	}
-	return buf.Bytes()
+	return b
 }
 
-func decode(data []byte, v interface{}) {
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(v); err != nil {
+func decode(data []byte, m proto.Message) {
+	if err := proto.Unmarshal(data, m); err != nil {
 		panic(err)
 	}
 }

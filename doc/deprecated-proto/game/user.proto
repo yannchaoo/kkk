@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package game.user;
+
+option go_package = "github.com/kkk/gameserver/gen/userpb;userpb";
+
+message LoginReq {
+  string account       = 1;
+  string password      = 2;
+  int64  uid           = 3;
+  string token         = 4;
+  int64  last_recv_seq = 5;
+}
+
+message LoginResp {
+  int64  uid       = 1;
+  string token     = 2;
+  uint64 game_id   = 3;
+  bool   reconnect = 4;
+}
+
+message LogoutReq {
+  int64 uid = 1;
+}
+
+message LogoutResp {}

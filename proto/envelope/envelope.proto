@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package internal;
+
+option go_package = "github.com/kkk/gameserver/gen/envelope;envelopepb";
+
+// Envelope 统一消息信封（spec §5.1）。
+message Envelope {
+  uint32 kind       = 1; // 0=call 1=reply 2=send 3=broadcast
+  string channel    = 2; // 广播频道（仅 broadcast）
+  uint64 src_id     = 3;
+  uint64 dst_id     = 4;
+  int32  route      = 5;
+  int64  seq        = 6;
+  int64  uid        = 7;
+  bytes  payload    = 8;
+  int32  reply_code = 9;
+  uint64 trace_id   = 10;
+}

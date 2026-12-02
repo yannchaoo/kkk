@@ -88,14 +88,14 @@ func main() {
 	crossCli := crossgen.NewCrossClient(mgrA.ForService(gameID))
 	done := make(chan struct{})
 	crossCli.To(roomID).Room().EnterRoom(
-		&room.EnterRoomReq{UID: 1, Snapshot: []byte("player-snapshot")},
+		&room.EnterRoomReq{Uid: 1, Snapshot: []byte("player-snapshot")},
 		func(resp *room.EnterRoomResp, err error) {
 			if err != nil {
 				log.Error.Printf("[demo] enter room: %v", err)
 				close(done)
 				return
 			}
-			log.Info.Printf("[demo] enter room via cross-process call: roomID=%d ok=%v", resp.RoomID, resp.OK)
+			log.Info.Printf("[demo] enter room via cross-process call: roomID=%d ok=%v", resp.RoomId, resp.Ok)
 			close(done)
 		})
 	<-done
@@ -103,7 +103,7 @@ func main() {
 	// ===== 场景 2：跨服结算回传，本服发奖（唯一写点走 WAL）=====
 	settleCh := make(chan int64, 1)
 	crossCli.To(roomID).Room().Settle(
-		&room.SettleReq{UID: 1, Score: 7},
+		&room.SettleReq{Uid: 1, Score: 7},
 		func(resp *room.SettleResp, err error) {
 			if err != nil {
 				log.Error.Printf("[demo] settle: %v", err)

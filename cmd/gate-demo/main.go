@@ -73,7 +73,7 @@ func runDemo() {
 	c := newClient(gateAddr)
 	defer c.close()
 	loginResp := c.login("alice", "pw", 0, "", 0)
-	log.Info.Printf("[demo] login ok: uid=%d", loginResp.UID)
+	log.Info.Printf("[demo] login ok: uid=%d", loginResp.Uid)
 
 	// 2. 业务请求（bag.QueryItem）
 	q := c.queryItem(1)
@@ -88,14 +88,14 @@ func runDemo() {
 	// 4. 重连（带 uid + token + lastRecvSeq）
 	c2 := newClient(gateAddr)
 	defer c2.close()
-	loginResp2 := c2.login("alice", "pw", loginResp.UID, loginResp.Token, lastSeq)
-	log.Info.Printf("[demo] reconnect ok: uid=%d reconnect=%v", loginResp2.UID, loginResp2.Reconnect)
+	loginResp2 := c2.login("alice", "pw", loginResp.Uid, loginResp.Token, lastSeq)
+	log.Info.Printf("[demo] reconnect ok: uid=%d reconnect=%v", loginResp2.Uid, loginResp2.Reconnect)
 
 	// 5. 顶号：另一连接用同账号登录，c2 应被踢。
 	c3 := newClient(gateAddr)
 	defer c3.close()
 	loginResp3 := c3.login("alice", "pw", 0, "", 0)
-	log.Info.Printf("[demo] new login from other conn: uid=%d", loginResp3.UID)
+	log.Info.Printf("[demo] new login from other conn: uid=%d", loginResp3.Uid)
 	time.Sleep(200 * time.Millisecond)
 	if c2.isClosed() {
 		log.Info.Printf("[demo] old session kicked by new login: OK")

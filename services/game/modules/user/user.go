@@ -39,7 +39,7 @@ func NewUserModule(gameID uint64, secret []byte) *UserModule {
 
 // Login 登录或重连。
 func (m *UserModule) Login(ctx *service.Context, req *LoginReq) (*LoginResp, error) {
-	uid := resolveUID(req.Account, req.Password, req.UID)
+	uid := resolveUID(req.Account, req.Password, req.Uid)
 	if uid == 0 {
 		return nil, errors.New("invalid account")
 	}
@@ -63,9 +63,9 @@ func (m *UserModule) Login(ctx *service.Context, req *LoginReq) (*LoginResp, err
 	m.mu.Unlock()
 
 	return &LoginResp{
-		UID:       uid,
+		Uid:       uid,
 		Token:     tok,
-		GameID:    m.gameID,
+		GameId:    m.gameID,
 		Reconnect: isReconnect,
 	}, nil
 }
@@ -73,7 +73,7 @@ func (m *UserModule) Login(ctx *service.Context, req *LoginReq) (*LoginResp, err
 // Logout 登出。
 func (m *UserModule) Logout(ctx *service.Context, req *LogoutReq) (*LogoutResp, error) {
 	m.mu.Lock()
-	delete(m.online, req.UID)
+	delete(m.online, req.Uid)
 	m.mu.Unlock()
 	return &LogoutResp{}, nil
 }

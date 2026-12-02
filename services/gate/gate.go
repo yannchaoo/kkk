@@ -3,9 +3,7 @@
 package gate
 
 import (
-	"bytes"
 	"encoding/binary"
-	"encoding/gob"
 	"time"
 
 	"github.com/kkk/gameserver/framework/envelope"
@@ -15,6 +13,7 @@ import (
 	"github.com/kkk/gameserver/framework/service"
 	"github.com/kkk/gameserver/services/game/gen"
 	"github.com/kkk/gameserver/services/game/modules/user"
+	"google.golang.org/protobuf/proto"
 )
 
 // Config gate 配置。
@@ -85,6 +84,7 @@ func (g *Gate) readLoop(conn network.Conn) {
 	for {
 		data, err := conn.Read()
 		if err != nil {
+			log.Info.Printf("gate: read from %s error: %v", conn.RemoteAddr(), err)
 			g.onDisconnect(conn)
 			return
 		}
@@ -129,6 +129,7 @@ func (g *Gate) handleFrame(conn network.Conn, frame *protocol.Frame) {
 func (g *Gate) handleLogin(conn network.Conn, frame *protocol.Frame) {
 	var req user.LoginReq
 	if err := decode(frame.Payload, &req); err != nil {
+		log.Warn.Printf("gate: decode login req failed: %v", err)
 		g.writeError(conn, frame.Route, frame.Seq, envelope.CodeInternal)
 		return
 	}
@@ -150,9 +151,9 @@ func (g *Gate) handleLogin(conn network.Conn, frame *protocol.Frame) {
 				return
 			}
 
-			sess, reconnected := g.sessions.Login(resp.UID, conn)
-			sess.Bind(resp.GameID, resp.Token)
-			log.Info.Printf("gate: uid %d login (reconnect=%v, reused=%v)", resp.UID, resp.Reconnect, reconnected)
+			sess, reconnected := g.sessions.Login(resp.Uid, conn)
+			sess.Bind(resp.GameId, resp.Token)
+			log.Info.Printf("gate: uid %d login (reconnect=%v, reused=%v)", resp.Uid, resp.Reconnect, reconnected)
 
 			// 重连：补发 seq > LastRecvSeq 的下行消息。
 			if req.LastRecvSeq > 0 {
@@ -243,9 +244,9 @@ func DecodeDown(data []byte) (code int32, payload []byte) {
 	return int32(binary.BigEndian.Uint32(data[0:4])), data[4:]
 }
 
-func decode(data []byte, v interface{}) error {
+func decode(data []byte, m proto.Message) error {
 	if len(data) == 0 {
 		return nil
 	}
-	return gob.NewDecoder(bytes.NewReader(data)).Decode(v)
+	return proto.Unmarshal(data, m)
 }

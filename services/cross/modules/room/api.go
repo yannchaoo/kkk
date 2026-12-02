@@ -1,31 +1,18 @@
-// Package room 跨服房间模块（示例跨服玩法，spec §9）。
-// 跨服 = 普通 world，其服务通过全局唯一 service_id 被本服代理调用。
+// Package room 跨服房间模块（DTO 由 proto 生成）。
 package room
 
-import "github.com/kkk/gameserver/framework/service"
+import (
+	roompb "github.com/kkk/gameserver/gen/room"
+	"github.com/kkk/gameserver/framework/service"
+)
 
-// EnterRoomReq 进入跨服房间请求（携带本服玩家数据快照的只读副本）。
-type EnterRoomReq struct {
-	UID      int64
-	Snapshot []byte
-}
-
-// EnterRoomResp 进入响应。
-type EnterRoomResp struct {
-	RoomID int64
-	OK     bool
-}
-
-// SettleReq 结算请求。
-type SettleReq struct {
-	UID   int64
-	Score int64
-}
-
-// SettleResp 结算响应（奖励由本服发放，跨服只算不清）。
-type SettleResp struct {
-	Reward int64
-}
+// DTO 由 proto 生成（gen/room）。
+type (
+	EnterRoomReq  = roompb.EnterRoomReq
+	EnterRoomResp = roompb.EnterRoomResp
+	SettleReq     = roompb.SettleReq
+	SettleResp    = roompb.SettleResp
+)
 
 // RoomAPI 跨服房间导出接口。
 type RoomAPI interface {

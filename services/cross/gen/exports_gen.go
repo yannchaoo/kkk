@@ -4,6 +4,7 @@ package gen
 
 import (
 	"github.com/kkk/gameserver/framework/envelope"
+	"github.com/kkk/gameserver/framework/log"
 	"github.com/kkk/gameserver/framework/service"
 	room "github.com/kkk/gameserver/services/cross/modules/room"
 )
@@ -13,6 +14,7 @@ func RegisterCross(s *service.Service, roomAPI room.RoomAPI) {
 	s.RegisterHandler(RouteRoomEnterRoom, func(ctx *service.Context) {
 		var req room.EnterRoomReq
 		if err := decode(ctx.Env().Payload, &req); err != nil {
+			log.Warn.Printf("room.EnterRoom decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
@@ -31,6 +33,7 @@ func RegisterCross(s *service.Service, roomAPI room.RoomAPI) {
 	s.RegisterHandler(RouteRoomSettle, func(ctx *service.Context) {
 		var req room.SettleReq
 		if err := decode(ctx.Env().Payload, &req); err != nil {
+			log.Warn.Printf("room.Settle decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
