@@ -43,6 +43,7 @@ cmd/server/    # all-in-one 框架示例（跨服务调用）
 cmd/gate-demo/ # M3 接入层集成 demo（登录→业务→断线重连→顶号）
 cmd/m4-demo/   # M4 业务层 demo（实体加载→落库→WAL→崩溃对账幂等）
 cmd/cross-demo/# M5 跨服 demo（双进程跨进程 Call / 结算回传 / 跨进程广播）
+cmd/loadtest/  # 单进程容量压测（N 玩家登录+请求，输出 QPS/延迟/内存）
 doc/           # 设计文档
 spec/          # 技术规格
 msgid.lock     # 消息号分配表（纳入版本库，已分配号永不回收）
@@ -116,5 +117,14 @@ go test ./...
   - **zap 日志后端**：`log.SetupZap(cfg)` 把输出接入 zap（JSON/console、级别），`log.Info.Printf` 等调用无需改动，`log.Reset()` 可恢复。
 - **三协议接入（已完成）**：network 统一 Conn/Server 抽象——TCP 与 KCP 共用长度包头帧（`streamConn`），WebSocket 以单条 WS 消息为一帧；gate 按 node.yaml 的 `listen` 同时启动 tcp/ws/kcp；三协议 echo 测试与 gate-demo（三端口同时监听）验证通过。
 - **实体生命周期（已完成）**：`entity.LoadComponent` 支持按组件懒加载（非核心组件首次访问时从存储恢复并缓存）；`player.Manager` 记录实体活跃时间，`EvictIdle`/`RunEvictor` 驱逐闲置实体（先落库脏组件再移除），在线操作通过 `Touch` 刷新活跃时间，实现"核心组件常驻、非核心懒加载、闲置回收"的分级管理。
+- **压测（已完成，spec §13.2）**：`cmd/loadtest` 单进程启动 gate+game 并模拟 N 个玩家（`-server` 可常驻供独立进程压测）。实测（每玩家 50 次 QueryItem，均 100% 连接/登录/成功）：
+
+| 玩家数 | QPS | P50 | P95 | P99 | 内存 Alloc/Sys | GC |
+| --- | --- | --- | --- | --- | --- | --- |
+| 500 | 22k | 15ms | 21ms | 26ms | 8.5 / 38MB | 4 |
+| 1000 | 29k | 34ms | 39ms | 43ms | 17.7 / 63MB | 8 |
+| 2000 | 26.5k | 73ms | 86ms | 101ms | 20 / 110MB | 10 |
+
+结论：**单进程 2000 在线 100% 成功**，QPS 在 26–29k 饱和；延迟随并发近似线性上升（单 dispatch 协程排队效应），内存线性增长但 GC 压力可控（10 万请求 10 次 GC）。
 
 > 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。
