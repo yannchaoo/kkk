@@ -3,9 +3,12 @@ package player
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 
@@ -27,18 +30,20 @@ type Manager struct {
 	wal      wal.WAL
 	replayer *wal.Replayer
 
-	mu        sync.RWMutex
-	entities  map[uint64]*entity.Entity
-	loadGroup singleflight.Group // 同一 uid 并发 Load 只真正加载一次
+	mu         sync.RWMutex
+	entities   map[uint64]*entity.Entity
+	lastActive map[uint64]time.Time // 实体最后访问时间（闲置驱逐用）
+	loadGroup  singleflight.Group   // 同一 uid 并发 Load 只真正加载一次
 }
 
 // NewManager 创建玩家实体管理器。
 func NewManager(repo store.Repository, w wal.WAL) *Manager {
 	m := &Manager{
-		repo:     repo,
-		wal:      w,
-		replayer: wal.NewReplayer(w),
-		entities: make(map[uint64]*entity.Entity),
+		repo:       repo,
+		wal:        w,
+		replayer:   wal.NewReplayer(w),
+		entities:   make(map[uint64]*entity.Entity),
+		lastActive: make(map[uint64]time.Time),
 	}
 	m.registerWALHandlers()
 	return m
@@ -68,6 +73,7 @@ func (m *Manager) Load(ctx context.Context, uid uint64) (*entity.Entity, error) 
 			return nil, err
 		}
 		e := entity.New(uid)
+		e.SetLoader(m.componentLoader) // 非核心组件按需懒加载
 		for name, b := range data {
 			if err := e.Restore(name, b); err != nil {
 				return nil, err
@@ -77,6 +83,7 @@ func (m *Manager) Load(ctx context.Context, uid uint64) (*entity.Entity, error) 
 
 		m.mu.Lock()
 		m.entities[uid] = e
+		m.lastActive[uid] = time.Now()
 		m.mu.Unlock()
 		return e, nil
 	})
@@ -121,6 +128,76 @@ func (m *Manager) Unload(ctx context.Context, uid uint64) error {
 		return nil
 	}
 	return m.flush(ctx, e)
+}
+
+// Touch 更新实体活跃时间（在线操作时调用，防止被闲置驱逐）。
+func (m *Manager) Touch(uid uint64) {
+	m.mu.Lock()
+	if _, ok := m.entities[uid]; ok {
+		m.lastActive[uid] = time.Now()
+	}
+	m.mu.Unlock()
+}
+
+// EvictIdle 驱逐闲置超过 threshold 的实体（落库脏组件后移除），返回驱逐数量。
+func (m *Manager) EvictIdle(ctx context.Context, threshold time.Duration) int {
+	now := time.Now()
+	m.mu.RLock()
+	var victims []uint64
+	for uid := range m.entities {
+		last, ok := m.lastActive[uid]
+		if !ok || now.Sub(last) > threshold {
+			victims = append(victims, uid)
+		}
+	}
+	m.mu.RUnlock()
+
+	n := 0
+	for _, uid := range victims {
+		if err := m.Unload(ctx, uid); err != nil {
+			log.Warn.Printf("player %d: evict flush failed: %v", uid, err)
+			continue
+		}
+		m.mu.Lock()
+		delete(m.lastActive, uid)
+		m.mu.Unlock()
+		n++
+	}
+	return n
+}
+
+// RunEvictor 后台定期驱逐闲置实体（进程内单例由调用方保证）。
+func (m *Manager) RunEvictor(ctx context.Context, interval, threshold time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if n := m.EvictIdle(ctx, threshold); n > 0 {
+				log.Info.Printf("player: evicted %d idle entities", n)
+			}
+		}
+	}
+}
+
+// componentLoader 从存储按需加载单个组件；缺失时返回默认组件。
+func (m *Manager) componentLoader(ctx context.Context, uid uint64, name string) (entity.Component, error) {
+	c, ok := entity.NewComponent(name)
+	if !ok {
+		return nil, fmt.Errorf("player: unknown component %q", name)
+	}
+	data, err := m.repo.Load(ctx, uid, []string{name})
+	if err != nil {
+		return nil, err
+	}
+	if b, ok := data[name]; ok {
+		if err := json.Unmarshal(b, c); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
 }
 
 // Replay 对账修复：重放所有未完成流水。

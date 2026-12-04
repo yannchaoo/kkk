@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kkk/gameserver/framework/entity"
 	"github.com/kkk/gameserver/framework/store"
@@ -148,4 +149,76 @@ func mustJSON(v interface{}) []byte {
 		panic(err)
 	}
 	return b
+}
+
+// testBag 测试用背包组件（用于验证懒加载）。
+type testBag struct {
+	entity.Base
+	Count int `json:"count"`
+}
+
+func (*testBag) Name() string { return "bag" }
+
+func TestLazyLoadComponent(t *testing.T) {
+	entity.RegisterFactory("bag", func() entity.Component { return &testBag{} })
+
+	repo := store.NewMemory()
+	ctx := context.Background()
+	if err := repo.Save(ctx, 1, map[string][]byte{
+		"wallet": mustJSON(map[string]int64{"gold": 50}),
+		"bag":    mustJSON(map[string]int{"count": 7}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(repo, wal.NewMemory())
+	e, err := mgr.Load(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 核心组件已加载，非核心未加载。
+	if _, ok := e.Get("wallet"); !ok {
+		t.Fatal("wallet should be loaded at login")
+	}
+	if _, ok := e.Get("bag"); ok {
+		t.Fatal("bag should not be loaded before access")
+	}
+
+	c, err := e.LoadComponent(ctx, "bag")
+	if err != nil {
+		t.Fatalf("lazy load: %v", err)
+	}
+	if b := c.(*testBag); b.Count != 7 {
+		t.Fatalf("bag count want 7, got %d", b.Count)
+	}
+	// 再次获取命中缓存。
+	c2, _ := e.LoadComponent(ctx, "bag")
+	if c2 != c {
+		t.Fatal("should return cached component")
+	}
+}
+
+func TestEvictIdle(t *testing.T) {
+	repo := store.NewMemory()
+	mgr := NewManager(repo, wal.NewMemory())
+	ctx := context.Background()
+
+	if _, err := mgr.Load(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	// 未闲置：不驱逐。
+	if n := mgr.EvictIdle(ctx, time.Hour); n != 0 {
+		t.Fatalf("want 0 evicted, got %d", n)
+	}
+	if _, ok := mgr.Get(1); !ok {
+		t.Fatal("should still be loaded")
+	}
+	// 闲置（threshold=0）→ 驱逐。
+	time.Sleep(10 * time.Millisecond)
+	if n := mgr.EvictIdle(ctx, 0); n != 1 {
+		t.Fatalf("want 1 evicted, got %d", n)
+	}
+	if _, ok := mgr.Get(1); ok {
+		t.Fatal("should be evicted after idle")
+	}
 }

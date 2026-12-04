@@ -47,6 +47,7 @@ func TestRepairLoopSingleton(t *testing.T) {
 	defer cancel()
 
 	go r.Run(ctx, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond) // 等第一个循环进入并占位
 	// 第二次应立即返回（不阻塞）。
 	done := make(chan struct{})
 	go func() { r.Run(ctx, 10*time.Millisecond); close(done) }()

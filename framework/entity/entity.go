@@ -5,10 +5,14 @@
 package entity
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sync"
 )
+
+// Loader 组件懒加载器：从未加载的存储里恢复一个组件（不存在时返回默认组件）。
+type Loader func(ctx context.Context, uid uint64, name string) (Component, error)
 
 // Component 数据组件接口。
 type Component interface {
@@ -40,9 +44,10 @@ func (b *Base) ClearDirty() { b.dirty = false }
 type Entity struct {
 	uid uint64
 
-	mu    sync.Mutex
-	comps map[string]Component
-	bus   *EventBus
+	mu     sync.Mutex
+	comps  map[string]Component
+	bus    *EventBus
+	loader Loader
 }
 
 // New 创建实体。
@@ -73,6 +78,33 @@ func (e *Entity) Get(name string) (Component, bool) {
 	defer e.mu.Unlock()
 	c, ok := e.comps[name]
 	return c, ok
+}
+
+// SetLoader 设置组件懒加载器（非核心组件按需加载）。
+func (e *Entity) SetLoader(fn Loader) {
+	e.mu.Lock()
+	e.loader = fn
+	e.mu.Unlock()
+}
+
+// LoadComponent 获取组件；不存在时经 loader 懒加载并缓存。
+func (e *Entity) LoadComponent(ctx context.Context, name string) (Component, error) {
+	e.mu.Lock()
+	if c, ok := e.comps[name]; ok {
+		e.mu.Unlock()
+		return c, nil
+	}
+	loader := e.loader
+	e.mu.Unlock()
+	if loader == nil {
+		return nil, fmt.Errorf("entity %d: no loader for component %q", e.uid, name)
+	}
+	c, err := loader(ctx, e.uid, name)
+	if err != nil {
+		return nil, err
+	}
+	e.Add(c)
+	return c, nil
 }
 
 // Snapshot 序列化指定组件（name -> JSON），用于落库。
