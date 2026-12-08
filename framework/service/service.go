@@ -5,9 +5,11 @@ package service
 import (
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/log"
+	"github.com/kkk/gameserver/framework/metrics"
 )
 
 // DefaultMailboxSize 默认 mailbox 容量（spec：统一调大到 8096）。
@@ -218,6 +220,11 @@ func (s *Service) dispatchLoop(idx int) {
 
 // safeDispatch 逐消息 panic 隔离：handler panic 不影响服务，后续消息继续消费。
 func (s *Service) safeDispatch(msg *Message) {
+	metrics.DispatchTotal.WithLabelValues(s.name).Inc()
+	start := time.Now()
+	defer func() {
+		metrics.HandlerDuration.WithLabelValues(s.name).Observe(time.Since(start).Seconds())
+	}()
 	defer func() {
 		if r := recover(); r != nil {
 			log.Error.Printf("service %s(%d) handler panic: %v (route=%d trace=%d uid=%d)",

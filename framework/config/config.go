@@ -18,6 +18,19 @@ type NodeConfig struct {
 	Redis      RedisConfig   `yaml:"redis"`
 	MySQL      MySQLConfig   `yaml:"mysql"`
 	Gametab    GametabConfig `yaml:"gametab"`
+	Timer      TimerConfig   `yaml:"timer"`
+	Metrics    MetricsConfig `yaml:"metrics"`
+}
+
+// TimerConfig 持久化定时器配置。
+type TimerConfig struct {
+	Interval string `yaml:"interval"` // 扫描间隔，默认 1s
+	Limit    int    `yaml:"limit"`    // 每轮最多处理数，默认 100
+}
+
+// MetricsConfig prometheus 指标端点配置。
+type MetricsConfig struct {
+	Addr string `yaml:"addr"` // /metrics 监听地址，空则不启用
 }
 
 // ProcessConfig 进程级配置。

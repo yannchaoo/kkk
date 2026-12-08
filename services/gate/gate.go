@@ -10,6 +10,7 @@ import (
 
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/log"
+	"github.com/kkk/gameserver/framework/metrics"
 	"github.com/kkk/gameserver/framework/network"
 	"github.com/kkk/gameserver/framework/protocol"
 	"github.com/kkk/gameserver/framework/service"
@@ -108,6 +109,7 @@ func (g *Gate) Stop() error {
 }
 
 func (g *Gate) onConnect(conn network.Conn) {
+	metrics.GateConnections.WithLabelValues(fmt.Sprint(g.cfg.GateID)).Inc()
 	log.Info.Printf("gate: conn from %s", conn.RemoteAddr())
 	go g.readLoop(conn)
 }
@@ -200,6 +202,7 @@ func (g *Gate) handleLogin(conn network.Conn, frame *protocol.Frame) {
 }
 
 func (g *Gate) onDisconnect(conn network.Conn) {
+	metrics.GateConnections.WithLabelValues(fmt.Sprint(g.cfg.GateID)).Dec()
 	sess := g.sessions.Detach(conn)
 	if sess != nil {
 		log.Info.Printf("gate: uid %d disconnected (session kept offline)", sess.UID())

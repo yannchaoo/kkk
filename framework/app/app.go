@@ -6,7 +6,9 @@
 package app
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/kkk/gameserver/components/etcd"
@@ -19,9 +21,11 @@ import (
 	"github.com/kkk/gameserver/framework/container"
 	"github.com/kkk/gameserver/framework/discovery"
 	"github.com/kkk/gameserver/framework/log"
+	"github.com/kkk/gameserver/framework/metrics"
 	"github.com/kkk/gameserver/framework/router"
 	"github.com/kkk/gameserver/framework/rpc"
 	"github.com/kkk/gameserver/framework/service"
+	"github.com/kkk/gameserver/framework/timer"
 	"github.com/kkk/gameserver/framework/transport"
 )
 
@@ -51,6 +55,8 @@ type App struct {
 
 	disc      discovery.Discovery
 	discOwned bool // discovery 由 app 创建（需负责关闭）
+	timer     *timer.Manager
+	cancel    context.CancelFunc
 	services  []*service.Service
 	extras    map[string]any
 }
@@ -65,8 +71,9 @@ func Run(opts Options) (*App, error) {
 	// 1. 基础设施组件：先 Init + Start，让 etcd client 就绪。
 	cont := container.New()
 	var etcdComp *etcd.Etcd
+	var mongoComp *mongo.Mongo
 	if !opts.SkipInfra {
-		etcdComp, err = loadComponents(cfg, cont)
+		etcdComp, mongoComp, err = loadComponents(cfg, cont)
 		if err != nil {
 			return nil, err
 		}
@@ -117,6 +124,23 @@ func Run(opts Options) (*App, error) {
 		extras:    make(map[string]any),
 	}
 
+	// 生命周期 ctx（timer 等后台任务的取消源）。
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancel = cancel
+
+	// 持久化定时器（有 mongo 时启用：timers 集合 + at-least-once 触发）。
+	if mongoComp != nil {
+		store, err := timer.NewMongo(ctx, mongoComp.Collection("timers"))
+		if err != nil {
+			a.rollback()
+			cancel()
+			return nil, fmt.Errorf("app: init timer: %w", err)
+		}
+		a.timer = timer.New(store, func(_ context.Context, t timer.Timer) error {
+			return mgr.Send(t.TargetService, t.Op, t.UID, t.Params)
+		}, parseDuration(cfg.Timer.Interval), cfg.Timer.Limit)
+	}
+
 	// 5. 按配置创建并注册服务。
 	for wi := range cfg.Worlds {
 		w := &cfg.Worlds[wi]
@@ -149,6 +173,14 @@ func Run(opts Options) (*App, error) {
 		return nil, fmt.Errorf("app: start router: %w", err)
 	}
 
+	// 7. 启动定时器与 metrics 端点。
+	if a.timer != nil {
+		go a.timer.Run(ctx)
+	}
+	if cfg.Metrics.Addr != "" {
+		go serveMetrics(cfg.Metrics.Addr)
+	}
+
 	log.Info.Printf("app: %q started (%d services, discovery=%T)", cfg.Process.Name, len(a.services), disc)
 	return a, nil
 }
@@ -162,6 +194,9 @@ func (a *App) Discovery() discovery.Discovery { return a.disc }
 // Stop 优雅停机：先停路由（注销发现 + 逆序停服务 + 关传输）→ 关闭自建发现 → 停组件。
 // 业务侧若有额外资源（如 gate 的 network server），应在调用本方法前先停。
 func (a *App) Stop() {
+	if a.cancel != nil {
+		a.cancel() // 先停后台任务（timer）
+	}
 	a.Router.Stop()
 	if a.discOwned {
 		if c, ok := a.disc.(interface{ Close() error }); ok {
@@ -188,19 +223,21 @@ func (a *App) rollback() {
 
 // loadComponents 按配置声明加载真实基础设施组件（log 无需实例，跳过）。
 // 返回 etcd 组件（若有），供构造 etcd 服务发现。
-func loadComponents(cfg *config.NodeConfig, cont *container.Container) (*etcd.Etcd, error) {
+func loadComponents(cfg *config.NodeConfig, cont *container.Container) (*etcd.Etcd, *mongo.Mongo, error) {
 	var etcdComp *etcd.Etcd
+	var mongoComp *mongo.Mongo
 	for _, name := range cfg.Components {
 		switch name {
 		case "log":
 			// 无组件实例
 		case "mongo":
-			if err := cont.Add(mongo.New(cfg.Mongo.URI, cfg.Mongo.Database)); err != nil {
-				return nil, fmt.Errorf("app: add mongo: %w", err)
+			mongoComp = mongo.New(cfg.Mongo.URI, cfg.Mongo.Database)
+			if err := cont.Add(mongoComp); err != nil {
+				return nil, nil, fmt.Errorf("app: add mongo: %w", err)
 			}
 		case "redis":
 			if err := cont.Add(redis.New(cfg.Redis.Addr, cfg.Redis.Password, cfg.Redis.DB)); err != nil {
-				return nil, fmt.Errorf("app: add redis: %w", err)
+				return nil, nil, fmt.Errorf("app: add redis: %w", err)
 			}
 		case "mysql":
 			my := mysql.New(cfg.MySQL.DSN)
@@ -214,7 +251,7 @@ func loadComponents(cfg *config.NodeConfig, cont *container.Container) (*etcd.Et
 				my.ConnMaxLifetime = d
 			}
 			if err := cont.Add(my); err != nil {
-				return nil, fmt.Errorf("app: add mysql: %w", err)
+				return nil, nil, fmt.Errorf("app: add mysql: %w", err)
 			}
 		case "etcd":
 			etcdComp = etcd.New(cfg.Etcd.Endpoints)
@@ -222,17 +259,27 @@ func loadComponents(cfg *config.NodeConfig, cont *container.Container) (*etcd.Et
 				etcdComp.DialTimeout = d
 			}
 			if err := cont.Add(etcdComp); err != nil {
-				return nil, fmt.Errorf("app: add etcd: %w", err)
+				return nil, nil, fmt.Errorf("app: add etcd: %w", err)
 			}
 		case "gametab":
 			if err := cont.Add(gametab.New(cfg.Gametab.Dir, nil)); err != nil {
-				return nil, fmt.Errorf("app: add gametab: %w", err)
+				return nil, nil, fmt.Errorf("app: add gametab: %w", err)
 			}
 		default:
-			return nil, fmt.Errorf("app: unknown component %q", name)
+			return nil, nil, fmt.Errorf("app: unknown component %q", name)
 		}
 	}
-	return etcdComp, nil
+	return etcdComp, mongoComp, nil
+}
+
+// serveMetrics 启动 /metrics HTTP 端点。
+func serveMetrics(addr string) {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", metrics.Handler())
+	log.Info.Printf("app: metrics on %s/metrics", addr)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Error.Printf("app: metrics server: %v", err)
+	}
 }
 
 func parseDuration(s string) time.Duration {

@@ -7,12 +7,14 @@ package rpc
 
 import (
 	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/log"
+	"github.com/kkk/gameserver/framework/metrics"
 	"github.com/kkk/gameserver/framework/router"
 	"github.com/kkk/gameserver/framework/service"
 )
@@ -97,6 +99,11 @@ func (m *Manager) call(srcID uint64, dstID uint64, route int32, uid int64, paylo
 	m.pending[seq] = pc
 	m.mu.Unlock()
 
+	dst := strconv.FormatUint(dstID, 10)
+	metrics.RPCCallTotal.WithLabelValues(dst, "call").Inc()
+	start := time.Now()
+	defer func() { metrics.RPCLatency.WithLabelValues(dst, "call").Observe(time.Since(start).Seconds()) }()
+
 	if err := m.router.Deliver(env); err != nil {
 		// 目标实例可能刚下线/路由表未同步，对 ErrInstanceGone 做有限重试。
 		if errors.Is(err, router.ErrInstanceGone) {
@@ -135,6 +142,10 @@ func (m *Manager) send(srcID uint64, dstID uint64, route int32, uid int64, paylo
 		Payload: payload,
 		TraceID: m.trace.Add(1),
 	}
+	dst := strconv.FormatUint(dstID, 10)
+	metrics.RPCCallTotal.WithLabelValues(dst, "send").Inc()
+	start := time.Now()
+	defer func() { metrics.RPCLatency.WithLabelValues(dst, "send").Observe(time.Since(start).Seconds()) }()
 	return m.router.Deliver(env)
 }
 
