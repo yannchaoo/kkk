@@ -21,9 +21,10 @@ import (
 // Config gate 配置。
 type Config struct {
 	GateID      uint64
-	GameID      uint64 // 目标 game service_id
-	Addr        string // 兼容旧配置：Listen 为空时作为 tcp 地址
+	GameID      uint64            // 目标 game service_id
+	Addr        string            // 兼容旧配置：Listen 为空时作为 tcp 地址
 	Listen      map[string]string // 协议 -> 监听地址：{"tcp":..., "ws":..., "kcp":...}
+	Shards      int               // dispatch 分片数（响应回调/写回按 uid 并行）
 	SessionTTL  time.Duration     // offline 会话保留时长，默认 120s
 	CallTimeout time.Duration     // 上行转发超时，默认 5s
 	IdleTimeout time.Duration     // 连接空闲超时，0 不启用
@@ -47,7 +48,7 @@ func New(cfg Config) *Gate {
 	if cfg.CallTimeout <= 0 {
 		cfg.CallTimeout = 5 * time.Second
 	}
-	svc := service.NewService("gate", cfg.GateID)
+	svc := service.NewService("gate", cfg.GateID, service.WithShards(cfg.Shards))
 	g := &Gate{
 		cfg:      cfg,
 		svc:      svc,

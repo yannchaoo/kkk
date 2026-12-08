@@ -40,6 +40,7 @@ type ServiceConfig struct {
 	Name         string            `yaml:"name"`
 	Listen       map[string]string `yaml:"listen"`
 	MailboxSize  int               `yaml:"mailbox_size"`
+	Shards       int               `yaml:"shards"` // dispatch 分片数（默认 1）
 	SessionTTL   string            `yaml:"session_ttl"`
 	ReplayBuffer int               `yaml:"replay_buffer"`
 }

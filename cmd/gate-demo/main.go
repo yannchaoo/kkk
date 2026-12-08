@@ -57,7 +57,9 @@ func main() {
 
 // spawnGame 根据配置创建 game 服务。
 func spawnGame(cfg *config.ServiceConfig, _ *config.WorldConfig, _ *app.App) (*service.Service, any, error) {
-	svc := service.NewService(cfg.Name, cfg.ID, service.WithMailboxSize(mailboxSize(cfg.MailboxSize)))
+	svc := service.NewService(cfg.Name, cfg.ID,
+		service.WithMailboxSize(mailboxSize(cfg.MailboxSize)),
+		service.WithShards(cfg.Shards))
 	gen.RegisterGame(svc, bag.NewBagModule(), user.NewUserModule(cfg.ID, secret))
 	return svc, nil, nil
 }
@@ -72,6 +74,7 @@ func spawnGate(cfg *config.ServiceConfig, _ *config.WorldConfig, a *app.App) (*s
 		GateID:      cfg.ID,
 		GameID:      gameCfg.ID,
 		Listen:      cfg.Listen, // 三协议：tcp/ws/kcp
+		Shards:      cfg.Shards,
 		SessionTTL:  parseDuration(cfg.SessionTTL, 120*time.Second),
 		CallTimeout: 3 * time.Second,
 	})

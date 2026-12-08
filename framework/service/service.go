@@ -21,7 +21,8 @@ type Service struct {
 	name        string
 	id          uint64
 	mailboxSize int
-	mailbox     chan *Message
+	shards      int             // dispatch 分片数（默认 1：单协程）
+	mailboxes   []chan *Message // 分片 mailbox（len = shards）
 
 	handlers map[int32]Handler
 	modules  []Module
@@ -48,20 +49,46 @@ func WithMailboxSize(n int) Option {
 	return func(s *Service) { s.mailboxSize = n }
 }
 
+// WithShards 设置 dispatch 分片数：消息按 uid % shards 落到固定分片，
+// 同一 uid 仍串行无锁，不同 uid 可并行处理（突破单 dispatch 协程瓶颈）。
+func WithShards(n int) Option {
+	return func(s *Service) {
+		if n > 0 {
+			s.shards = n
+		}
+	}
+}
+
 // NewService 创建服务实例（尚未启动）。
 func NewService(name string, id uint64, opts ...Option) *Service {
 	s := &Service{
 		name:        name,
 		id:          id,
 		mailboxSize: DefaultMailboxSize,
+		shards:      1,
 		handlers:    make(map[int32]Handler),
 		quit:        make(chan struct{}),
 	}
 	for _, o := range opts {
 		o(s)
 	}
-	s.mailbox = make(chan *Message, s.mailboxSize)
+	s.mailboxes = make([]chan *Message, s.shards)
+	for i := range s.mailboxes {
+		s.mailboxes[i] = make(chan *Message, s.mailboxSize)
+	}
 	return s
+}
+
+// mailboxFor 按 uid 选择分片 mailbox（同一 uid 固定分片 → 串行）。
+func (s *Service) mailboxFor(uid int64) chan *Message {
+	if s.shards <= 1 {
+		return s.mailboxes[0]
+	}
+	idx := uid % int64(s.shards)
+	if idx < 0 {
+		idx = -idx
+	}
+	return s.mailboxes[int(idx)]
 }
 
 // Name 返回服务名。
@@ -101,8 +128,10 @@ func (s *Service) Start() {
 		return
 	}
 	s.started = true
-	s.wg.Add(1)
-	go s.dispatchLoop()
+	for i := 0; i < s.shards; i++ {
+		s.wg.Add(1)
+		go s.dispatchLoop(i)
+	}
 }
 
 // Stop 停止 dispatch 协程并逆序销毁模块。可安全重复调用。
@@ -125,9 +154,11 @@ func (s *Service) Stop() {
 }
 
 // Deliver 投递一条消息到 mailbox（非阻塞，满时按来源分级，spec §4.3）。
+// 按 uid 路由到分片，同一 uid 固定分片保证串行。
 func (s *Service) Deliver(msg *Message) error {
+	mb := s.mailboxFor(msg.Env.UID)
 	select {
-	case s.mailbox <- msg:
+	case mb <- msg:
 		return nil
 	default:
 		// 满：进入背压分级。
@@ -136,8 +167,12 @@ func (s *Service) Deliver(msg *Message) error {
 	switch msg.Source {
 	case SourceCallback, SourceReply:
 		// 不可丢：阻塞工作协程直到投递成功（回压 worker 池 / 响应丢失代价高）。
-		s.mailbox <- msg
-		return nil
+		select {
+		case mb <- msg:
+			return nil
+		case <-s.quit:
+			return errors.New("service stopped")
+		}
 	case SourceCall:
 		// 立即回 ErrBusy，业务自行重试/降级。
 		if s.sendReply != nil {
@@ -168,13 +203,14 @@ func (s *Service) Deliver(msg *Message) error {
 	}
 }
 
-func (s *Service) dispatchLoop() {
+func (s *Service) dispatchLoop(idx int) {
 	defer s.wg.Done()
+	mb := s.mailboxes[idx]
 	for {
 		select {
 		case <-s.quit:
 			return
-		case msg := <-s.mailbox:
+		case msg := <-mb:
 			s.safeDispatch(msg)
 		}
 	}

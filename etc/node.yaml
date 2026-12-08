@@ -15,11 +15,13 @@ worlds:
           tcp: 0.0.0.0:7001
           ws: 0.0.0.0:7002
           kcp: 0.0.0.0:7003
+        shards: 4
         session_ttl: 120s
         replay_buffer: 256
       - id: 1000002
         name: game
         mailbox_size: 8096
+        shards: 4
       - id: 1000003
         name: scene
         mailbox_size: 8096

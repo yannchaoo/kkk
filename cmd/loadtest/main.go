@@ -38,6 +38,7 @@ var (
 	requestsFlag = flag.Int("requests", 50, "每玩家请求数")
 	gateFlag     = flag.String("gate", "", "gate 地址（空则读 node.yaml 的 tcp）")
 	serverFlag   = flag.Bool("server", false, "只启动服务端并常驻（供独立进程压测）")
+	shardsFlag   = flag.Int("shards", 0, "覆盖 gate/game 的 dispatch 分片数（0=用 node.yaml）")
 )
 
 var secret = []byte("loadtest-secret")
@@ -95,9 +96,19 @@ func main() {
 }
 
 func spawnGame(cfg *config.ServiceConfig, _ *config.WorldConfig, _ *app.App) (*service.Service, any, error) {
-	svc := service.NewService(cfg.Name, cfg.ID, service.WithMailboxSize(mailbox(cfg.MailboxSize)))
+	svc := service.NewService(cfg.Name, cfg.ID,
+		service.WithMailboxSize(mailbox(cfg.MailboxSize)),
+		service.WithShards(shardsOf(cfg.Shards)))
 	gen.RegisterGame(svc, bag.NewBagModule(), user.NewUserModule(cfg.ID, secret))
 	return svc, nil, nil
+}
+
+// shardsOf 返回生效分片数：命令行 -shards 优先，否则用配置。
+func shardsOf(cfgShards int) int {
+	if *shardsFlag > 0 {
+		return *shardsFlag
+	}
+	return cfgShards
 }
 
 func spawnGate(cfg *config.ServiceConfig, _ *config.WorldConfig, a *app.App) (*service.Service, any, error) {
@@ -109,6 +120,7 @@ func spawnGate(cfg *config.ServiceConfig, _ *config.WorldConfig, a *app.App) (*s
 		GateID:      cfg.ID,
 		GameID:      gameCfg.ID,
 		Listen:      cfg.Listen,
+		Shards:      shardsOf(cfg.Shards),
 		SessionTTL:  120 * time.Second,
 		CallTimeout: 5 * time.Second,
 	})
