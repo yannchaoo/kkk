@@ -129,5 +129,6 @@ go test ./...
 结论：单进程 2000 在线 100% 成功；**单 dispatch 协程是瓶颈**，改为 4 分片后 QPS 从 26.5k 翻倍到 52k、P99 从 101ms 降到 45ms（详见下条）。
 
 - **dispatch 分片（已完成）**：`service.WithShards(n)` 把消息按 `uid % n` 路由到多个 dispatch 协程——**同一 uid 仍串行无锁，不同 uid 并行**；gate 与 game 均支持，由 node.yaml 的 `shards` 字段配置（默认 1）。这是压测暴露瓶颈后的定向优化：`cmd/loadtest -shards N` 可现场对比。
+- **请求对象池（已完成）**：rpcgen 为每个请求类型生成 `sync.Pool`，handler 用 `*req = Type{}` 清零后复用、显式 `Put` 归还，避免每次 Unmarshal 分配请求结构。2000 玩家实测：QPS 45–51k、P99 45–61ms（较无池版本约 +10% QPS、-25% P99）。**踩坑记录**：初版用 `proto.Reset(req) + defer Put`，并发压测下反而严重劣化（P99 飙到 4s）；改为零值赋值 + 显式 Put 后恢复——说明对象池在热路径上与 defer/Reset 组合有坑，落地需实测。
 
 > 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。

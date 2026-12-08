@@ -3,6 +3,8 @@
 package gen
 
 import (
+	"sync"
+
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/log"
 	"github.com/kkk/gameserver/framework/service"
@@ -10,16 +12,24 @@ import (
 	user "github.com/kkk/gameserver/services/game/modules/user"
 )
 
+var poolBagQueryItem = sync.Pool{New: func() any { return new(bag.QueryItemReq) }}
+var poolBagDropItem = sync.Pool{New: func() any { return new(bag.DropItemReq) }}
+var poolUserLogin = sync.Pool{New: func() any { return new(user.LoginReq) }}
+var poolUserLogout = sync.Pool{New: func() any { return new(user.LogoutReq) }}
+
 // RegisterGame 把 game 服务所有模块导出接口注册到 service。
 func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 	s.RegisterHandler(RouteBagQueryItem, func(ctx *service.Context) {
-		var req bag.QueryItemReq
-		if err := decode(ctx.Env().Payload, &req); err != nil {
+		req := poolBagQueryItem.Get().(*bag.QueryItemReq)
+		*req = bag.QueryItemReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolBagQueryItem.Put(req)
 			log.Warn.Printf("bag.QueryItem decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
-		resp, err := bagAPI.QueryItem(ctx, &req)
+		resp, err := bagAPI.QueryItem(ctx, req)
+		poolBagQueryItem.Put(req)
 		if err != nil {
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
@@ -32,13 +42,16 @@ func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 		ctx.Reply(payload, envelope.CodeOK)
 	})
 	s.RegisterHandler(RouteBagDropItem, func(ctx *service.Context) {
-		var req bag.DropItemReq
-		if err := decode(ctx.Env().Payload, &req); err != nil {
+		req := poolBagDropItem.Get().(*bag.DropItemReq)
+		*req = bag.DropItemReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolBagDropItem.Put(req)
 			log.Warn.Printf("bag.DropItem decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
-		resp, err := bagAPI.DropItem(ctx, &req)
+		resp, err := bagAPI.DropItem(ctx, req)
+		poolBagDropItem.Put(req)
 		if err != nil {
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
@@ -51,13 +64,16 @@ func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 		ctx.Reply(payload, envelope.CodeOK)
 	})
 	s.RegisterHandler(RouteUserLogin, func(ctx *service.Context) {
-		var req user.LoginReq
-		if err := decode(ctx.Env().Payload, &req); err != nil {
+		req := poolUserLogin.Get().(*user.LoginReq)
+		*req = user.LoginReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolUserLogin.Put(req)
 			log.Warn.Printf("user.Login decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
-		resp, err := userAPI.Login(ctx, &req)
+		resp, err := userAPI.Login(ctx, req)
+		poolUserLogin.Put(req)
 		if err != nil {
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
@@ -70,13 +86,16 @@ func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 		ctx.Reply(payload, envelope.CodeOK)
 	})
 	s.RegisterHandler(RouteUserLogout, func(ctx *service.Context) {
-		var req user.LogoutReq
-		if err := decode(ctx.Env().Payload, &req); err != nil {
+		req := poolUserLogout.Get().(*user.LogoutReq)
+		*req = user.LogoutReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolUserLogout.Put(req)
 			log.Warn.Printf("user.Logout decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
-		resp, err := userAPI.Logout(ctx, &req)
+		resp, err := userAPI.Logout(ctx, req)
+		poolUserLogout.Put(req)
 		if err != nil {
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
