@@ -130,7 +130,7 @@ go test ./...
 
 - **dispatch 分片（已完成）**：`service.WithShards(n)` 把消息按 `uid % n` 路由到多个 dispatch 协程——**同一 uid 仍串行无锁，不同 uid 并行**；gate 与 game 均支持，由 node.yaml 的 `shards` 字段配置（默认 1）。这是压测暴露瓶颈后的定向优化：`cmd/loadtest -shards N` 可现场对比。
 - **请求对象池（已完成）**：rpcgen 为每个请求类型生成 `sync.Pool`，handler 用 `*req = Type{}` 清零后复用、显式 `Put` 归还，避免每次 Unmarshal 分配请求结构。2000 玩家实测：QPS 45–51k、P99 45–61ms（较无池版本约 +10% QPS、-25% P99）。**踩坑记录**：初版用 `proto.Reset(req) + defer Put`，并发压测下反而严重劣化（P99 飙到 4s）；改为零值赋值 + 显式 Put 后恢复——说明对象池在热路径上与 defer/Reset 组合有坑，落地需实测。
-- **持久化定时器（已完成，spec §7.5）**：`framework/timer` 提供 `Timer` / `Store` / `Manager`——任务先落存储（mongo `timers` 集合，自动建 `{status,exec_at}` 索引；无 mongo 时用内存实现）、到期扫描后投递、**投递成功才 MarkDone**（at-least-once，投递 op 需幂等）、启动时补执行崩溃前到期的任务。app 在有 mongo 时自动装配，投递走 `rpc.Send`；`timer.interval/limit` 由 node.yaml 配置。
+- **定时调度器（已完成，spec §7.5）**：`framework/timer.Scheduler` 为内存最小堆调度（**不持久化**）——支持一次性（`At` 指定未来某刻）、固定间隔（`Every`）、每日某点（`DailyAt(5,0)` 即"每日 5 点、间隔 24h"）；到期投递走 `rpc.Send`，周期任务自动推进（跳过已过期周期、不补触发）。进程重启后任务失效，跨重启业务应改为"可重算"（持久化 `next_at`，启动时按当前时间重算）。
 - **metrics（已完成，spec §4.2）**：`framework/metrics` 基于 prometheus 暴露 `kkk_dispatch_total`、`kkk_handler_duration_seconds`、`kkk_rpc_call_total`、`kkk_rpc_call_duration_seconds`、`kkk_gate_connections`、`kkk_gate_bytes_total`；service/rpc/gate 均已埋点；node.yaml 配 `metrics.addr` 后 app 自动启动 `/metrics`（promhttp 格式）。
 
 > 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。
