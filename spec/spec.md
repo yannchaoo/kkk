@@ -98,7 +98,7 @@ type Component interface {
 
 | 组件 | 开源选型 | 说明 |
 | --- | --- | --- |
-| config | spf13/viper | YAML，支持热加载 |
+| config | yaml.v3 + fsnotify | YAML，支持热加载（`config.Watch`：fsnotify 监听 + 防抖 + 原子替换，解析失败保留旧配置） |
 | log | uber-go/zap | 结构化日志，按服务名打标 |
 | mysql | gorm.io/gorm | 可选保留组件，默认不加载 |
 | mongo | go.mongodb.org/mongo-driver | **主存储** |
@@ -407,7 +407,7 @@ stub.To(service_id).Module.Method(req, cb)
 
 ## 9. 跨服玩法（框架无跨服概念）
 
-- 跨服 = 普通 world（一组进程 + 一个 etcd 前缀 `/worlds/{worldID}/`），框架只提供两个通用能力：`watch_worlds` 与全局唯一 service_id。
+- 跨服 = 普通 world（一组进程 + 一个 etcd 前缀 `/worlds/{worldID}/`），框架只提供两个通用能力：`watch_worlds` 与全局唯一 service_id（已实现：`discovery.WatchWorlds`，watch `/worlds/` 前缀，事件 `WorldEvent{World, Info, Added}`）。
 - 赛季制 = 新赛季开新 world，旧 world 进程停掉、前缀随 lease 消失。
 - **玩家跨服接入 = 本服代理转发（方案 A）**：玩家连接保持在本服 gate，本服 game 代理转发到跨服 room；断线重连逻辑完全复用。
 - 跨服期间：本服生成数据快照（只读副本）随调用带给跨服 room；本服该玩家标记 `in_cross`；结算由跨服 room 回传本服 game 落库发奖（**奖励发放以本服为唯一写点**，走 WAL）。

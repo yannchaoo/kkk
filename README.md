@@ -132,5 +132,7 @@ go test ./...
 - **请求对象池（已完成）**：rpcgen 为每个请求类型生成 `sync.Pool`，handler 用 `*req = Type{}` 清零后复用、显式 `Put` 归还，避免每次 Unmarshal 分配请求结构。2000 玩家实测：QPS 45–51k、P99 45–61ms（较无池版本约 +10% QPS、-25% P99）。**踩坑记录**：初版用 `proto.Reset(req) + defer Put`，并发压测下反而严重劣化（P99 飙到 4s）；改为零值赋值 + 显式 Put 后恢复——说明对象池在热路径上与 defer/Reset 组合有坑，落地需实测。
 - **定时调度器（已完成，spec §7.5）**：`framework/timer.Scheduler` 为内存最小堆调度（**不持久化**）——支持一次性（`At` 指定未来某刻）、固定间隔（`Every`）、每日某点（`DailyAt(5,0)` 即"每日 5 点、间隔 24h"）；到期投递走 `rpc.Send`，周期任务自动推进（跳过已过期周期、不补触发）。进程重启后任务失效，跨重启业务应改为"可重算"（持久化 `next_at`，启动时按当前时间重算）。
 - **metrics（已完成，spec §4.2）**：`framework/metrics` 基于 prometheus 暴露 `kkk_dispatch_total`、`kkk_handler_duration_seconds`、`kkk_rpc_call_total`、`kkk_rpc_call_duration_seconds`、`kkk_gate_connections`、`kkk_gate_bytes_total`；service/rpc/gate 均已埋点；node.yaml 配 `metrics.addr` 后 app 自动启动 `/metrics`（promhttp 格式）。
+- **WatchWorlds（已完成，spec §9）**：`discovery.WatchWorlds(ctx, worlds, fn)` 监听服务实例变更（跨 world）——`worlds` 为空监听全部、否则按 world 过滤，事件 `WorldEvent{World, Info, Added}`；Memory（订阅者 + Register/Deregister 通知）与 etcd（watch `/worlds/` 前缀，delete 从 key 解析出 world/id）两套实现；app 按 `world.watch_worlds` 自动启动监听。
+- **config 热加载（已完成，spec §4.2）**：`config.Watch(path, onChange)` 用 fsnotify 监听文件所在目录（兼容编辑器"写临时文件再 rename"），100ms 防抖；`Load` 成功才回调原子替换，解析失败保留旧配置并告警、不中断监听；app 启动时 watch，`Stop` 时停止。
 
 > 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。
