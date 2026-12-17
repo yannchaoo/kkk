@@ -124,3 +124,56 @@ func TestDiscoveryEtcd(t *testing.T) {
 		}
 	}
 }
+
+// TestWatchWorlds 验证 etcd 跨 world 监听：/worlds/ 前缀的增删事件（按 worlds 过滤）。
+func TestWatchWorlds(t *testing.T) {
+	e, cli := startEmbedded(t)
+	defer e.Close()
+	defer cli.Close()
+	ctx := context.Background()
+
+	d, err := NewDiscovery(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := make(chan discovery.WorldEvent, 16)
+	wctx, wcancel := context.WithCancel(ctx)
+	defer wcancel()
+	if err := d.WatchWorlds(wctx, []int64{2}, func(ev discovery.WorldEvent) {
+		events <- ev
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// world 1 不在监听范围（被过滤）。
+	if err := d.Register(discovery.Info{ID: 3001, Name: "game", Addr: "a", World: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// world 2 匹配。
+	if err := d.Register(discovery.Info{ID: 3002, Name: "room", Addr: "b", World: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case ev := <-events:
+		if ev.World != 2 || !ev.Added || ev.Info.ID != 3002 {
+			t.Fatalf("unexpected event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting world add event")
+	}
+
+	if err := d.Deregister(3002); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-events:
+		if ev.World != 2 || ev.Added || ev.Info.ID != 3002 {
+			t.Fatalf("unexpected delete event: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting world delete event")
+	}
+}

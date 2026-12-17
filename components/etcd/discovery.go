@@ -272,3 +272,69 @@ func idFromKey(key, prefix string) uint64 {
 	}
 	return id
 }
+
+// WatchWorlds 监听 /worlds/ 前缀的服务实例变更（跨 world 发现）。
+// worlds 为空表示监听全部；ctx 取消时停止。
+func (d *Discovery) WatchWorlds(ctx context.Context, worlds []int64, fn func(discovery.WorldEvent)) error {
+	accept := worldFilter(worlds)
+	wch := d.client.Watch(ctx, worldPrefix, clientv3.WithPrefix())
+	go func() {
+		for wr := range wch {
+			for _, ev := range wr.Events {
+				switch ev.Type {
+				case clientv3.EventTypePut:
+					var info discovery.Info
+					if err := json.Unmarshal(ev.Kv.Value, &info); err != nil {
+						log.Warn.Printf("etcd discovery: bad world value: %v", err)
+						continue
+					}
+					if accept(info.World) {
+						safeCall(fn, discovery.WorldEvent{World: info.World, Info: info, Added: true})
+					}
+				case clientv3.EventTypeDelete:
+					world, id := parseWorldKey(string(ev.Kv.Key))
+					if accept(world) {
+						safeCall(fn, discovery.WorldEvent{
+							World: world,
+							Info:  discovery.Info{ID: id, World: world},
+							Added: false,
+						})
+					}
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+// parseWorldKey 解析 /worlds/{worldID}/services/{id}。
+func parseWorldKey(key string) (world int64, id uint64) {
+	rest := strings.TrimPrefix(key, worldPrefix)
+	parts := strings.Split(rest, "/")
+	if len(parts) != 3 {
+		return 0, 0
+	}
+	w, _ := strconv.ParseInt(parts[0], 10, 64)
+	i, _ := strconv.ParseUint(parts[2], 10, 64)
+	return w, i
+}
+
+// worldFilter 生成 world 过滤函数：空列表接受全部。
+func worldFilter(worlds []int64) func(int64) bool {
+	if len(worlds) == 0 {
+		return func(int64) bool { return true }
+	}
+	set := make(map[int64]struct{}, len(worlds))
+	for _, w := range worlds {
+		set[w] = struct{}{}
+	}
+	return func(w int64) bool {
+		_, ok := set[w]
+		return ok
+	}
+}
+
+func safeCall(fn func(discovery.WorldEvent), ev discovery.WorldEvent) {
+	defer func() { _ = recover() }()
+	fn(ev)
+}

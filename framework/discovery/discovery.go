@@ -4,7 +4,10 @@
 // 接口保持不变（spec §4.6、§6）。
 package discovery
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 // State 服务实例状态。
 type State int
@@ -27,6 +30,13 @@ type Info struct {
 	State State
 }
 
+// WorldEvent 跨 world 服务实例变更事件。
+type WorldEvent struct {
+	World int64
+	Info  Info
+	Added bool // true=新增/更新，false=移除
+}
+
 // Discovery 服务发现接口（M1 只读注册表，Watch 留 M2）。
 type Discovery interface {
 	// Register 注册/更新一个服务实例。
@@ -41,32 +51,53 @@ type Discovery interface {
 	ListWorld(world int64) []Info
 	// Instances 返回指定服务名的所有实例（可跨 world，用于区分同名服务）。
 	Instances(name string) []Info
+	// WatchWorlds 持续监听服务实例变更（跨 world 发现）。worlds 为空表示监听全部；
+	// fn 在后台 goroutine 调用，ctx 取消后停止。
+	WatchWorlds(ctx context.Context, worlds []int64, fn func(WorldEvent)) error
 }
 
 // Memory 内存实现，适用于单进程 all-in-one 或开发环境。
 type Memory struct {
 	mu sync.RWMutex
 	m  map[uint64]Info
+
+	watchMu  sync.Mutex
+	watchers map[uint64]watcher
+	watchSeq uint64
+}
+
+// watcher 跨 world 监听订阅者。
+type watcher struct {
+	fn     func(WorldEvent)
+	accept func(int64) bool
 }
 
 // NewMemory 创建内存发现实现。
 func NewMemory() *Memory {
-	return &Memory{m: make(map[uint64]Info)}
+	return &Memory{
+		m:        make(map[uint64]Info),
+		watchers: make(map[uint64]watcher),
+	}
 }
 
 // Register 注册/更新服务实例。
 func (d *Memory) Register(info Info) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.m[info.ID] = info
+	d.mu.Unlock()
+	d.notify(WorldEvent{World: info.World, Info: info, Added: true})
 	return nil
 }
 
 // Deregister 注销服务实例。
 func (d *Memory) Deregister(id uint64) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	info, ok := d.m[id]
 	delete(d.m, id)
+	d.mu.Unlock()
+	if ok {
+		d.notify(WorldEvent{World: info.World, Info: info, Added: false})
+	}
 	return nil
 }
 
@@ -113,4 +144,58 @@ func (d *Memory) Instances(name string) []Info {
 		}
 	}
 	return out
+}
+
+// WatchWorlds 监听服务实例变更（worlds 为空表示全部）。
+func (d *Memory) WatchWorlds(ctx context.Context, worlds []int64, fn func(WorldEvent)) error {
+	accept := worldFilter(worlds)
+	d.watchMu.Lock()
+	d.watchSeq++
+	id := d.watchSeq
+	d.watchers[id] = watcher{fn: fn, accept: accept}
+	d.watchMu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		d.watchMu.Lock()
+		delete(d.watchers, id)
+		d.watchMu.Unlock()
+	}()
+	return nil
+}
+
+// notify 向订阅者分发事件（锁外调用，单个订阅者 panic 不影响其它订阅者）。
+func (d *Memory) notify(ev WorldEvent) {
+	d.watchMu.Lock()
+	list := make([]watcher, 0, len(d.watchers))
+	for _, w := range d.watchers {
+		list = append(list, w)
+	}
+	d.watchMu.Unlock()
+
+	for _, w := range list {
+		if w.accept(ev.World) {
+			safeCall(w.fn, ev)
+		}
+	}
+}
+
+// worldFilter 生成 world 过滤函数：空列表接受全部。
+func worldFilter(worlds []int64) func(int64) bool {
+	if len(worlds) == 0 {
+		return func(int64) bool { return true }
+	}
+	set := make(map[int64]struct{}, len(worlds))
+	for _, w := range worlds {
+		set[w] = struct{}{}
+	}
+	return func(w int64) bool {
+		_, ok := set[w]
+		return ok
+	}
+}
+
+func safeCall(fn func(WorldEvent), ev WorldEvent) {
+	defer func() { _ = recover() }()
+	fn(ev)
 }

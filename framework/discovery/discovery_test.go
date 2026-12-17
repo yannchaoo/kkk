@@ -1,6 +1,10 @@
 package discovery
 
-import "testing"
+import (
+	"context"
+	"testing"
+	"time"
+)
 
 func TestListWorld(t *testing.T) {
 	d := NewMemory()
@@ -33,5 +37,40 @@ func TestInstances(t *testing.T) {
 	}
 	if got := d.Instances("none"); len(got) != 0 {
 		t.Fatalf("none want 0, got %d", len(got))
+	}
+}
+
+func TestWatchWorlds(t *testing.T) {
+	d := NewMemory()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	events := make(chan WorldEvent, 10)
+	if err := d.WatchWorlds(ctx, []int64{2}, func(ev WorldEvent) { events <- ev }); err != nil {
+		t.Fatal(err)
+	}
+
+	// world 1 不在监听范围（被过滤）。
+	_ = d.Register(Info{ID: 1, Name: "game", Addr: "a", World: 1})
+	// world 2 匹配。
+	_ = d.Register(Info{ID: 2, Name: "room", Addr: "b", World: 2})
+	// world 2 注销。
+	_ = d.Deregister(2)
+
+	var got []WorldEvent
+	timeout := time.After(2 * time.Second)
+	for len(got) < 2 {
+		select {
+		case ev := <-events:
+			got = append(got, ev)
+		case <-timeout:
+			t.Fatalf("timeout, got %d events", len(got))
+		}
+	}
+	if got[0].World != 2 || !got[0].Added || got[0].Info.ID != 2 {
+		t.Fatalf("unexpected add event: %+v", got[0])
+	}
+	if got[1].World != 2 || got[1].Added || got[1].Info.ID != 2 {
+		t.Fatalf("unexpected delete event: %+v", got[1])
 	}
 }

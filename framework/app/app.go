@@ -55,8 +55,9 @@ type App struct {
 
 	disc      discovery.Discovery
 	discOwned bool // discovery 由 app 创建（需负责关闭）
-	sched     *timer.Scheduler
-	cancel    context.CancelFunc
+	sched      *timer.Scheduler
+	cancel     context.CancelFunc
+	configStop func()
 	services  []*service.Service
 	extras    map[string]any
 }
@@ -166,8 +167,33 @@ func Run(opts Options) (*App, error) {
 
 	// 7. 启动定时调度器与 metrics 端点。
 	go a.sched.Run(ctx)
+
+	// 8. 跨 world 发现：按 world.watch_worlds 监听其他 world 的服务变更。
+	for i := range cfg.Worlds {
+		if worlds := cfg.Worlds[i].WatchWorlds; len(worlds) > 0 {
+			if err := disc.WatchWorlds(ctx, worlds, func(ev discovery.WorldEvent) {
+				log.Info.Printf("discovery: world %d service %d(%s) added=%v",
+					ev.World, ev.Info.ID, ev.Info.Name, ev.Added)
+			}); err != nil {
+				log.Warn.Printf("app: watch worlds %v: %v", worlds, err)
+			}
+		}
+	}
 	if cfg.Metrics.Addr != "" {
 		go serveMetrics(cfg.Metrics.Addr)
+	}
+
+	// 9. 配置热加载：文件变化后重新解析，成功则原子替换 a.Cfg。
+	if opts.ConfigPath != "" {
+		stop, werr := config.Watch(opts.ConfigPath, func(newCfg *config.NodeConfig) {
+			a.Cfg = newCfg
+			log.Info.Printf("app: config reloaded (process=%s, worlds=%d)", newCfg.Process.Name, len(newCfg.Worlds))
+		})
+		if werr != nil {
+			log.Warn.Printf("app: config watch: %v", werr)
+		} else {
+			a.configStop = stop
+		}
 	}
 
 	log.Info.Printf("app: %q started (%d services, discovery=%T)", cfg.Process.Name, len(a.services), disc)
@@ -185,6 +211,9 @@ func (a *App) Discovery() discovery.Discovery { return a.disc }
 func (a *App) Stop() {
 	if a.cancel != nil {
 		a.cancel() // 先停后台任务（scheduler）
+	}
+	if a.configStop != nil {
+		a.configStop()
 	}
 	if a.sched != nil {
 		a.sched.Stop()
