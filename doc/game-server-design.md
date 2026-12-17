@@ -11,7 +11,7 @@
   - v0.8：Module 从 yaml 配置改为**业务代码注册**（`RegisterServiceType` + `AddModule`，注册时指定模块名，§3.3、§9）；明确方法号唯一性单位为「导出接口.方法」，同名方法三层不冲突；模块名仅用于可读名显示（§5.4）。
   - v0.7：**service_id 定为数字**（配置规划号段 + etcd 事务占位，§5.5）；**删除框架级"跨服"概念**——跨服只是一个普通 world，单服进程通过 `watch_worlds` 发现其他 world 的服务（§6、§7 重写）；**node.yaml 改为每进程一份、可承载多 world 服务**（形态 B，watch_worlds 在 world 级，§9）。
   - v0.2：新增跨服设计方案（§7）；广播改为框架内实现（§5.6）；确定网络库选型（附录 B）与 DB 异步化范式（附录 C）；重连默认同 gate；消息号代码生成；暂不考虑热更；容量目标定为单进程 2000 玩家。
-  - v0.3：新增 MongoDB 组件与策划配置组件（§3.2、§3.4）；策划配置为 Excel 导出的 JSON，支持热更；导出工具选定 Luban（tabtoy 已停更两年半，弃用）。
+  - v0.3：新增 MongoDB 组件与策划配置组件（§3.2、§3.4）；策划配置为 Excel 导出的 JSON，支持热更。
   - v0.4：服务间调用 API 修正为异步回调（原阻塞式 `Call` 与串行模型矛盾）；服务间路由从手写消息号升级为 `service.module.method` 方法路由，Module 通过接口声明导出方法，消息号由代码生成自动分配；保留受管制的 `SyncCall` 阻塞变体（dispatch 协程调用即 panic）。
   - v0.5：跨服从单一 Global 域泛化为**多跨服域**（§7）：域 = 命名的跨服集群（warzone-1/cross-arena/global 等），区服与域多对多，etcd 前缀泛化为 `/cross/{domain}/`，进程通过 `cross_domains` 配置声明参与的域。
   - v0.6：存储选型调整——MongoDB 升为**主存储**（承载玩家数据），MySQL 降级为可选保留组件；新增数据建模约定（§3.5）。
@@ -34,7 +34,7 @@
 | 10 | 跨服广播               | 框架内频道式广播（不走 Redis Pub/Sub）                       | §5.6  |
 | 11 | 跨服玩法               | 框架无跨服概念：跨服=普通 world，watch_worlds 发现 + service_id 直接寻址 + 本服代理转发 | §7    |
 | 12 | MongoDB 组件           | mongo-driver 封装的标准组件                                  | §3.2  |
-| 13 | 策划配置组件，支持热更 | Excel→JSON（Luban 导出）+ 内存表 + fsnotify 热更             | §3.4  |
+| 13 | 策划配置组件，支持热更 | Excel→JSON + 内存表 + fsnotify 热更                          | §3.4  |
 | 14 | 玩家实体方案           | Entity + 轻充血数据组件；逐组件分表 + WAL 流水对账               | §3.5  |
 
 ---
@@ -112,9 +112,9 @@ type Component interface {
 
 | 组件        | 开源选型                      | 说明                        |
 | --------- | ------------------------- | ------------------------- |
-| config    | spf13/viper               | YAML 配置，支持热加载（配置热更，非代码热更） |
-| log       | uber-go/zap               | 结构化日志，按服务名打标              |
-| mysql     | gorm.io/gorm              | 可选保留组件，默认可不加载（v0.6 起玩家主数据归 Mongo） |
+| config    | yaml.v3 + fsnotify               | YAML 配置，支持热加载（`config.Watch`，配置热更，非代码热更） |
+| log       | 标准库 log（zap 可选后端）        | 结构化日志；默认标准库，`log.SetupZap` 可切 zap |
+| mysql     | database/sql + go-sql-driver/mysql | 可选保留组件，默认可不加载（v0.6 起玩家主数据归 Mongo） |
 | mongo     | go.mongodb.org/mongo-driver | **主存储**：玩家数据（文档模型）+ 日志、行为记录等灵活 schema 数据，建模约定见 §3.5 |
 | redis     | redis/go-redis            | 连接池、缓存、分布式锁               |
 | etcd      | go.etcd.io/etcd/client/v3 | 服务发现 + 可选配置中心             |
@@ -122,7 +122,7 @@ type Component interface {
 | metrics   | prometheus/client_golang  | 可选组件                      |
 | timer     | 框架内置（基于时间轮或堆）             | 投递回 mailbox 保证串行          |
 | broadcast | 框架内置（§5.6）                | 跨进程/跨 world 频道广播                |
-| gametab   | 自研薄层 + Luban（导出工具） | 策划配置（Excel→JSON），支持热更，见 §3.4 |
+| gametab   | 自研薄层（Excel→JSON） | 策划配置，支持热更，见 §3.4 |
 
 ### 3.6 定时器组件：内存定时 + 持久化定时 + 全服事件
 
@@ -187,19 +187,16 @@ func (m *BagModule) OnInit(s svc.Context) error {
 
 ### 3.4 策划配置组件（gametab）：Excel→JSON + 热更
 
-策划配置的完整链路分两段：**离线导出管线**（Excel → JSON → 强类型 Go 代码）和**运行时组件**（加载、查询、热更）。
+策划配置的完整链路分两段：**离线导出管线**（Excel → JSON）和**运行时组件**（加载、查询、热更）。
 
 #### 3.4.1 离线导出管线
 
 ```
-策划 Excel（.xlsx）──► Luban 导出 ──► JSON 数据文件（每表一个，如 hero.json / item.json）
-                                 └──► 强类型 Go 结构体（代码生成，如 hero_gen.go）
+策划 Excel（.xlsx）──► 导出 JSON ──► JSON 数据文件（每表一个，如 hero.json / item.json）
 ```
 
-- 导出工具选用 **Luban**（focus-creative-games/luban，4681 star，2026-10 仍在活跃维护）：目前国内游戏配置方案的事实标准，支持 Excel/CSV 多数据源、JSON/bin/protobuf 多输出格式、强类型 Go 代码生成，并内置主键唯一、枚举、跨表引用等校验能力（正好是 §3.4.3 热更安全机制所需）。
-  - 曾评估 tabtoy（davyxu/tabtoy）：Go 原生但自 2024-06 起停更，弃用。
-  - Luban 工具本身是 .NET 实现，**dotnet runtime 只在策划/CI 导出环节需要，不进服务端运行时**，服务端仍是纯 Go。
-- 导出的 JSON 与生成代码纳入版本库管理，**JSON 是运行时唯一数据源**（服务端不读 xlsx）。
+- 导出工具不作限定：任意 Excel→JSON 工具均可（策划自选或 CI 脚本）；服务端只读取 JSON，不关心导出工具。
+- 导出的 JSON 纳入版本库管理，**JSON 是运行时唯一数据源**（服务端不读 xlsx）。
 
 #### 3.4.2 运行时加载与查询
 
@@ -232,7 +229,7 @@ for _, item := range gametab.AllItem() { ... }
 1. **原子切换、无锁读取**：整批表放在一个不可变快照里，热更 = 替换 `atomic.Value` 里的快照指针。任何时刻 `Get` 拿到的要么全是旧版、要么全是新版，**不存在半新半旧的中间态**，无需读写锁。
 2. **与串行模型自洽**：切换发生在组件侧 goroutine，但**通知走 mailbox**——服务的 `OnTablesReloaded` handler 在 dispatch 协程执行，业务刷新派生数据不违反串行约束（§4.3）。
 3. **消息处理内一致性**：业务在单个消息 handler 开头取一次快照引用，本次处理内看到的配置版本一致；下一个消息自然看到新版本。**不追求"全服同一时刻切版本"**（各进程切换存在毫秒级先后，业务须容忍；强一致场景如跨服比赛用 §3.4.4 的版本对齐）。
-4. **失败安全**：新表校验不过 → 旧表继续服务，进程不崩；校验规则（类型、主键、引用）由 Luban 生成代码内置的校验器 + 自定义 checker 完成。
+4. **失败安全**：新表校验不过 → 旧表继续服务，进程不崩；校验规则（JSON 可解析性、主键、引用）由 gametab 加载时的解析校验 + 自定义 checker 完成。
 5. **版本号**：每次成功重载递增版本号（并尝试写入文件头/`version.json`），日志与玩家协议报错时带版本号便于排查"配置未生效"类问题。
 
 #### 3.4.4 多进程一致性
@@ -839,7 +836,6 @@ gametab:
 ├── tools/
 │   ├── rpcgen/                # 方法路由代码生成：扫导出接口 → 消息号/stub/注册胶水/名称表（§5.4）
 │   ├── protoc-gen-msgid/      # 客户端消息号生成（与 rpcgen 共用 msgid.lock 注册表）
-│   └── luban (外部依赖)        # 策划表导出：xlsx → JSON + 强类型 Go 代码
 ├── data/
 │   └── tables/                # 策划配置 JSON（hero.json / item.json / version.json）
 ├── cmd/
@@ -874,7 +870,7 @@ gametab:
 | 玩家跨服接入 | 本服代理转发（方案 A）                  | 玩家连接始终在本服 gate，本服 game 代理转发到跨服 world；复用重连逻辑、安全边界清晰；预留直连方案切换（§7.3） |
 | 断线重连    | 默认同 gate 重连                    | 会话不跨 gate 迁移，初版简化                                                                            |
 | 热更新     | 代码不热更；策划配置热更                  | 代码走滚动重启；策划配置走 gametab 原子切换热更（§3.4）                                                        |
-| 策划配置    | Excel→JSON（Luban 导出）+ 强类型代码生成 | JSON 为运行时唯一数据源；热更原子切换、失败保留旧表、通知回环 mailbox 保持串行（§3.4）；Luban 为 .NET 工具，仅在导出环节使用 |
+| 策划配置    | Excel→JSON + 内存表 | JSON 为运行时唯一数据源；热更原子切换、失败保留旧表、通知回环 mailbox 保持串行（§3.4） |
 | MongoDB   | 主存储：承载玩家数据；MySQL 组件保留可选    | 玩家数据逐组件分表（组件→集合映射）；跨组件一致性用 WAL 道具/货币流水 + 幂等重放 + 对账修复（§3.5） |
 | 玩家实体    | Entity + 轻充血数据组件，逻辑在 Module    | 组件承载数据并可带自身不变量方法（禁 IO、禁跨组件依赖）；跨组件联动走实体内事件；逐组件分表，非全落库（§3.5） |
 | 容量目标    | 单进程 2000 在线玩家                  | 作为网络层与 mailbox 容量设计基线                                                                        |
@@ -887,9 +883,9 @@ gametab:
 2. **跨服 world 数据存储**：跨服排行（rank）用 Redis ZSET 还是 Mongo？跨服房间状态是否需要持久化（断线后战场恢复）？多个跨服 world 并存时存储是独立实例还是共享集群按 world 分 db？待具体玩法确定。
 3. **跨服匹配的准入校验**：匹配服务需要玩家战力等数据，是本服 game 随请求带快照，还是跨服 world 回查本服？（前者简单，后者数据新；建议前者。）
 4. **广播可靠性边界**：当前定义为尽力投递。是否有业务（如跨服战场帧）需要有序/可靠的进程间广播？如有，需为特定频道加 seq + 重传，代价较大，建议尽量用 Call/Push 替代。
-5. **策划配置大表性能**：JSON 文本解析在单表十万行以上时加载/热更耗时明显（预计数百 ms~秒级）。若实际出现大表，切换到 Luban 的 bin/protobuf 二进制导出格式，或热更改为增量加载。初版按 JSON 实现。
+5. **策划配置大表性能**：JSON 文本解析在单表十万行以上时加载/热更耗时明显（预计数百 ms~秒级）。若实际出现大表，切换到 protobuf/binary 导出格式，或热更改为增量加载。初版按 JSON 实现。
 6. **MongoDB 运维方案**：玩家数据主存储确定后，副本集部署规格、备份策略（oplog/定时快照）、慢查询监控需要一份运维方案；WAL 流水集合的写入量级与归档策略（按天分片）建议并入 §12.1 的原型压测一起验证。
-7. **跨服 world 的编组与运营**：框架层面赛季制跨服 = 新开 world + 各单服更新 `watch_worlds` 配置。但"哪些区编入哪个跨服 world、何时开赛"的编组数据本身存哪（etcd 配置 key / Mongo）、`watch_worlds` 变更如何不重启进程生效（viper 热加载 + 动态增删 watch），需要一套运维约定，初版建议 etcd 配置 key + GM 命令触发 reload。
+7. **跨服 world 的编组与运营**：框架层面赛季制跨服 = 新开 world + 各单服更新 `watch_worlds` 配置。但"哪些区编入哪个跨服 world、何时开赛"的编组数据本身存哪（etcd 配置 key / Mongo）、`watch_worlds` 变更如何不重启进程生效（config 热加载 + 动态增删 watch），需要一套运维约定，初版建议 etcd 配置 key + GM 命令触发 reload。
 8. **WAL 修复 job 的执行者与并发约束**：修复 job 重放"邮件领取"时，若该玩家正在线操作背包，会破坏"同一玩家串行"的铁律。需明确：修复只针对离线玩家执行，还是把重放请求路由进 game 服务的 mailbox 走正常串行路径；job 本身的单例/分片也要定。
 9. **实体加载中/离线被访问的行为**：登录加载的 AsyncCall 完成前，上行消息就到了——排队还是拒绝？好友查看离线玩家资料、公会成员列表这类"访问离线玩家"的需求走什么路径（拉起实体 or 只读快照直查库）？两条都要给答案。
 10. **`Instances()` 跨 world 同名服务混淆**：world 1 和 world 9001 都部署了 `game` 类型服务时，按名字过滤会返回两个 world 的实例混在一起。`Instances()` 需要 world 过滤参数（默认本 world）。

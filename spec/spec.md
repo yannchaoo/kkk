@@ -27,7 +27,7 @@
 | 跨服广播 | 框架内频道式广播 | 消息量 = 进程数 |
 | 跨服玩法 | 跨服 = 普通 world | `watch_worlds` 白名单发现 + service_id 寻址 |
 | MongoDB 主存储 | mongo-driver 封装标准组件 | 逐组件分表 |
-| 策划配置热更 | Luban 导出 JSON + 内存表 + fsnotify | 原子切换、失败保留旧表 |
+| 策划配置热更 | 自研 JSON 表 + 内存表 + fsnotify | 原子切换、失败保留旧表 |
 
 ### 1.3 非目标
 
@@ -99,8 +99,8 @@ type Component interface {
 | 组件 | 开源选型 | 说明 |
 | --- | --- | --- |
 | config | yaml.v3 + fsnotify | YAML，支持热加载（`config.Watch`：fsnotify 监听 + 防抖 + 原子替换，解析失败保留旧配置） |
-| log | uber-go/zap | 结构化日志，按服务名打标 |
-| mysql | gorm.io/gorm | 可选保留组件，默认不加载 |
+| log | 标准库 log（zap 可选后端） | 结构化日志；默认标准库，`log.SetupZap` 可切 zap |
+| mysql | database/sql + go-sql-driver/mysql | 可选保留组件，默认不加载 |
 | mongo | go.mongodb.org/mongo-driver | **主存储** |
 | redis | redis/go-redis | 连接池、缓存、分布式锁 |
 | etcd | go.etcd.io/etcd/client/v3 | 服务发现 + 可选配置中心 |
@@ -108,21 +108,24 @@ type Component interface {
 | metrics | prometheus/client_golang | 可选 |
 | timer | 框架内置 | 投递回 mailbox 保证串行 |
 | broadcast | 框架内置 | 频道广播 |
-| gametab | 自研薄层 + Luban | 策划配置，热更 |
+| gametab | 自研薄层（JSON 表） | 策划配置，fsnotify 热更 |
 
 ### 4.3 Service（Actor）模型
 
 ```go
 type Service struct {
-    name     string
-    mailbox  chan *Message        // 业务消息队列（默认 8096）
-    dispatch ...                  // 唯一业务协程
-    modules  []Module
-    routes   map[int32]Handler
+    name        string
+    id          uint64            // service_id
+    shards      int               // dispatch 分片数（默认 1）
+    mailboxes   []chan *Message   // 每分片一个 mailbox（默认 8096/片）
+    modules     []Module
+    handlers    map[int32]Handler
+    invoker     Invoker           // 服务间调用（由 rpc.Manager 注入）
 }
 ```
 
-- 启动：创建 mailbox → 启动唯一 dispatch 协程 → 向进程内路由表注册。
+- 启动：创建分片 mailbox → 启动 `shards` 个 dispatch 协程 → 向进程内路由表注册。
+- **分片语义**：`shards = 1`（默认）为单协程串行；`shards = N` 时按 `uid % N` 路由到固定分片，同一 uid 仍串行无锁、不同 uid 并行。
 - **异常隔离**：dispatch 循环对每条消息执行 `recover`——handler panic → 记日志（含 trace_id、消息号）→ Call 场景回 `ErrInternal` → 继续下一条。进程级致命错误（初始化失败）仍 fail-fast。
 
 **mailbox 满的背压分级策略（满即非阻塞投递失败，按来源区分）：**
@@ -139,38 +142,33 @@ type Service struct {
 
 ```go
 type Module interface {
-    OnInit(s ServiceContext) error
+    OnInit(s *service.Service) error
     OnDestroy() error
 }
 ```
 
-- **业务代码注册**，注册时指定模块名（不进 yaml）：
+- **接口即导出清单**：可被远程调用的方法写在 `services/{svc}/modules/{mod}/api.go` 的接口里，编译期强制实现，未声明不导出。
 
 ```go
-func init() {
-    svc.RegisterServiceType("game", func(s svc.Context) error {
-        svc.AddModule(s, "user", &UserModule{})
-        svc.AddModule(s, "bag",  &BagModule{})
-        svc.AddModule(s, "mail", &MailModule{})
-        return nil
-    })
-}
-```
-
-- **接口即导出清单**：可被远程调用的方法通过接口显式声明，编译期强制实现，未声明不导出。
-
-```go
+// services/game/modules/bag/api.go
 type BagAPI interface {
-    QueryItem(ctx *svc.Context, req *QueryItemReq) (*QueryItemResp, error)
-    DropItem(ctx *svc.Context, req *DropItemReq) (*DropItemResp, error)
+    QueryItem(ctx *service.Context, req *QueryItemReq) (*QueryItemResp, error)
+    DropItem(ctx *service.Context, req *DropItemReq) (*DropItemResp, error)
 }
 
-func (m *BagModule) OnInit(s svc.Context) error {
-    return svc.Export[BagAPI](s, m)   // "game.bag.QueryItem" 可被远程调用
-}
+// services/game/modules/bag/bag.go
+func (m *BagModule) QueryItem(ctx *service.Context, req *QueryItemReq) (*QueryItemResp, error)
 ```
 
-- 模块名仅用于可读名（`game.bag.QueryItem`）与日志/监控，**不参与寻址**。
+- **rpcgen 生成注册胶水**：扫描 `modules/*/api.go`，生成 `services/{svc}/gen/` 下的 `exports_gen.go`（路由常量 + `RegisterGame` 注册函数，handler 内 `decode`/`encode` + 请求对象池）、`routes_gen.go`、`client_gen.go`、`names_gen.go`。
+- **服务装配（业务代码 / spawn 函数）**，模块名不入 yaml：
+
+```go
+svc := service.NewService("game", cfg.ID, service.WithShards(cfg.Shards))
+gen.RegisterGame(svc, bag.NewBagModule(), user.NewUserModule(cfg.ID, secret))
+```
+
+- 模块名仅用于可读名（`game.bag.QueryItem`，见 `names_gen.go`）与日志/监控，**不参与寻址**。
 - Module 所有 handler 在宿主 Service 的 dispatch 协程执行，天然串行。
 
 ### 4.5 Entity + 组件（轻充血）
@@ -183,19 +181,54 @@ func (m *BagModule) OnInit(s svc.Context) error {
 ### 4.6 Discovery 接口
 
 ```go
+type Info struct {
+    ID    uint64 // service_id，全局唯一
+    Name  string // 服务名（gate/game/room/...）
+    Addr  string // 跨进程地址 host:port
+    World int64  // 所属 world ID
+    State State  // StateOnline / StateHang / StateOffline
+}
+
+type WorldEvent struct {
+    World int64
+    Info  Info
+    Added bool // true=新增/更新，false=移除
+}
+
 type Discovery interface {
-    Register(ctx, ...) error
-    Deregister(ctx, ...) error
-    Watch(ctx, prefix) ...
-    List(...) ...
+    Register(info Info) error
+    Deregister(id uint64) error
+    Get(id uint64) (Info, bool)
+    List() []Info
+    ListWorld(world int64) []Info
+    Instances(name string) []Info
+    WatchWorlds(ctx context.Context, worlds []int64, fn func(WorldEvent)) error
 }
 ```
 
-- etcd 是其中一个实现，后续可替换 Consul/Nacos 不动框架其他部分。
+- etcd 是其中一个实现（lease 10s 保活 + `/serviceids/` 与 `/worlds/` 事务双写 + watch 维护本地路由表），后续可替换 Consul/Nacos 不动框架其他部分。
+- `WatchWorlds` 跨 world 发现：事件来自 watch `/worlds/` 前缀；`worlds` 为空监听全部。
 
-### 4.7 network.Server 接口
+### 4.7 network.Server / Conn 接口
 
-统一 `Listen()/OnConnect/OnMessage/OnClose`、心跳、优雅关闭。TCP（标准库 net + 长度包头）、WebSocket（coder/websocket 或 gorilla）、KCP（xtaci/kcp-go）三实现，对上层产出完全一致的连接抽象。
+```go
+type Conn interface {
+    Read() ([]byte, error)    // 读取一帧负载（阻塞）
+    Write(data []byte) error  // 写入一帧（并发安全）
+    Close() error
+    RemoteAddr() string
+}
+
+type Server interface {
+    Listen(addr string) error
+    OnConnect(fn func(Conn))
+    OnClose(fn func(Conn))
+    Close() error
+}
+```
+
+- 数据由上层循环调用 `Conn.Read()` 主动拉取（无 `OnMessage` 回调）；读空闲超时由 `idle` 参数控制。
+- TCP（标准库 net + 4B 长度包头）、WebSocket（gorilla/websocket，一条 WS 二进制消息 = 一帧）、KCP（xtaci/kcp-go，复用长度包头）三实现，对上层产出完全一致的连接抽象。
 
 ---
 
@@ -456,7 +489,7 @@ framework/     # 框架层：container/ service/ router/ rpc/ discovery/ network
 components/    # 基础设施组件：mongo/ redis/ etcd/ metrics/ gametab/ mysql/
 services/      # 业务：gate/ game/modules/ scene/modules/ cross/(room/arena/rank)
 proto/         # internal/（信封） client/（option (msgid) 标注消息号）
-tools/         # rpcgen/ protoc-gen-msgid/ （luban 外部依赖）
+tools/         # rpcgen/ protoc-gen-msgid/ （代码生成工具链）
 data/tables/   # 策划配置 JSON
 cmd/server/main.go
 etc/           # node.yaml
@@ -519,7 +552,7 @@ etc/           # node.yaml
 2. 跨服 world 数据存储（rank 用 Redis ZSET 还是 Mongo；跨服房间状态是否持久化）。
 3. 跨服匹配准入校验（本服带快照 vs 跨服回查，建议前者）。
 4. 广播可靠性边界（是否需要有序/可靠进程间广播）。
-5. 策划配置大表性能（十万行以上切 Luban bin/protobuf 或增量加载）。
+5. 策划配置大表性能（十万行以上切 protobuf/binary 导出或增量加载）。
 6. MongoDB 运维方案（副本集、备份、慢查询、WAL 归档）。
 7. 跨服编组与运营（编组数据存哪、`watch_worlds` 变更如何不重启生效）。
 8. WAL 修复 job 执行者与并发约束（只针对离线玩家 or 路由进 mailbox 串行）。
