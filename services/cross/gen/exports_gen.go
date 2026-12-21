@@ -3,22 +3,218 @@
 package gen
 
 import (
+	"sync"
+
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/log"
 	"github.com/kkk/gameserver/framework/service"
+	group "github.com/kkk/gameserver/services/cross/modules/group"
+	match "github.com/kkk/gameserver/services/cross/modules/match"
+	rank "github.com/kkk/gameserver/services/cross/modules/rank"
 	room "github.com/kkk/gameserver/services/cross/modules/room"
 )
 
+var poolGroupCreateGroup = sync.Pool{New: func() any { return new(group.CreateGroupReq) }}
+var poolGroupJoinGroup = sync.Pool{New: func() any { return new(group.JoinGroupReq) }}
+var poolGroupLeaveGroup = sync.Pool{New: func() any { return new(group.LeaveGroupReq) }}
+var poolGroupGetGroup = sync.Pool{New: func() any { return new(group.GetGroupReq) }}
+var poolMatchEnqueue = sync.Pool{New: func() any { return new(match.EnqueueReq) }}
+var poolMatchPoll = sync.Pool{New: func() any { return new(match.PollReq) }}
+var poolRankReportScore = sync.Pool{New: func() any { return new(rank.ReportScoreReq) }}
+var poolRankQueryRank = sync.Pool{New: func() any { return new(rank.QueryRankReq) }}
+var poolRoomEnterRoom = sync.Pool{New: func() any { return new(room.EnterRoomReq) }}
+var poolRoomSettle = sync.Pool{New: func() any { return new(room.SettleReq) }}
+
 // RegisterCross 把 cross 服务所有模块导出接口注册到 service。
-func RegisterCross(s *service.Service, roomAPI room.RoomAPI) {
+// 返回错误用于启动期可读名一致性校验（spec §14.13）：运行时服务名须与生成时服务名一致。
+func RegisterCross(s *service.Service, groupAPI group.GroupAPI, matchAPI match.MatchAPI, rankAPI rank.RankAPI, roomAPI room.RoomAPI) error {
+	s.RegisterHandler(RouteGroupCreateGroup, func(ctx *service.Context) {
+		req := poolGroupCreateGroup.Get().(*group.CreateGroupReq)
+		*req = group.CreateGroupReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolGroupCreateGroup.Put(req)
+			log.Warn.Printf("group.CreateGroup decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := groupAPI.CreateGroup(ctx, req)
+		poolGroupCreateGroup.Put(req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
+	s.RegisterHandler(RouteGroupJoinGroup, func(ctx *service.Context) {
+		req := poolGroupJoinGroup.Get().(*group.JoinGroupReq)
+		*req = group.JoinGroupReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolGroupJoinGroup.Put(req)
+			log.Warn.Printf("group.JoinGroup decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := groupAPI.JoinGroup(ctx, req)
+		poolGroupJoinGroup.Put(req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
+	s.RegisterHandler(RouteGroupLeaveGroup, func(ctx *service.Context) {
+		req := poolGroupLeaveGroup.Get().(*group.LeaveGroupReq)
+		*req = group.LeaveGroupReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolGroupLeaveGroup.Put(req)
+			log.Warn.Printf("group.LeaveGroup decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := groupAPI.LeaveGroup(ctx, req)
+		poolGroupLeaveGroup.Put(req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
+	s.RegisterHandler(RouteGroupGetGroup, func(ctx *service.Context) {
+		req := poolGroupGetGroup.Get().(*group.GetGroupReq)
+		*req = group.GetGroupReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolGroupGetGroup.Put(req)
+			log.Warn.Printf("group.GetGroup decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := groupAPI.GetGroup(ctx, req)
+		poolGroupGetGroup.Put(req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
+	s.RegisterHandler(RouteMatchEnqueue, func(ctx *service.Context) {
+		req := poolMatchEnqueue.Get().(*match.EnqueueReq)
+		*req = match.EnqueueReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolMatchEnqueue.Put(req)
+			log.Warn.Printf("match.Enqueue decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := matchAPI.Enqueue(ctx, req)
+		poolMatchEnqueue.Put(req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
+	s.RegisterHandler(RouteMatchPoll, func(ctx *service.Context) {
+		req := poolMatchPoll.Get().(*match.PollReq)
+		*req = match.PollReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolMatchPoll.Put(req)
+			log.Warn.Printf("match.Poll decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := matchAPI.Poll(ctx, req)
+		poolMatchPoll.Put(req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
+	s.RegisterHandler(RouteRankReportScore, func(ctx *service.Context) {
+		req := poolRankReportScore.Get().(*rank.ReportScoreReq)
+		*req = rank.ReportScoreReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolRankReportScore.Put(req)
+			log.Warn.Printf("rank.ReportScore decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := rankAPI.ReportScore(ctx, req)
+		poolRankReportScore.Put(req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
+	s.RegisterHandler(RouteRankQueryRank, func(ctx *service.Context) {
+		req := poolRankQueryRank.Get().(*rank.QueryRankReq)
+		*req = rank.QueryRankReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolRankQueryRank.Put(req)
+			log.Warn.Printf("rank.QueryRank decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		resp, err := rankAPI.QueryRank(ctx, req)
+		poolRankQueryRank.Put(req)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		payload, err := encode(resp)
+		if err != nil {
+			ctx.Reply(nil, envelope.CodeInternal)
+			return
+		}
+		ctx.Reply(payload, envelope.CodeOK)
+	})
 	s.RegisterHandler(RouteRoomEnterRoom, func(ctx *service.Context) {
-		var req room.EnterRoomReq
-		if err := decode(ctx.Env().Payload, &req); err != nil {
+		req := poolRoomEnterRoom.Get().(*room.EnterRoomReq)
+		*req = room.EnterRoomReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolRoomEnterRoom.Put(req)
 			log.Warn.Printf("room.EnterRoom decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
-		resp, err := roomAPI.EnterRoom(ctx, &req)
+		resp, err := roomAPI.EnterRoom(ctx, req)
+		poolRoomEnterRoom.Put(req)
 		if err != nil {
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
@@ -31,13 +227,16 @@ func RegisterCross(s *service.Service, roomAPI room.RoomAPI) {
 		ctx.Reply(payload, envelope.CodeOK)
 	})
 	s.RegisterHandler(RouteRoomSettle, func(ctx *service.Context) {
-		var req room.SettleReq
-		if err := decode(ctx.Env().Payload, &req); err != nil {
+		req := poolRoomSettle.Get().(*room.SettleReq)
+		*req = room.SettleReq{}
+		if err := decode(ctx.Env().Payload, req); err != nil {
+			poolRoomSettle.Put(req)
 			log.Warn.Printf("room.Settle decode failed: %v (len=%d hex=%x)", err, len(ctx.Env().Payload), ctx.Env().Payload)
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
 		}
-		resp, err := roomAPI.Settle(ctx, &req)
+		resp, err := roomAPI.Settle(ctx, req)
+		poolRoomSettle.Put(req)
 		if err != nil {
 			ctx.Reply(nil, envelope.CodeInternal)
 			return
@@ -49,5 +248,6 @@ func RegisterCross(s *service.Service, roomAPI room.RoomAPI) {
 		}
 		ctx.Reply(payload, envelope.CodeOK)
 	})
+	return ValidateRouteNames(s.Name(), s.Routes())
 }
 

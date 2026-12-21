@@ -125,3 +125,60 @@ func TestSendNoReply(t *testing.T) {
 		t.Fatal("send not delivered")
 	}
 }
+
+// TestSyncCall 验证 SyncCall 在非 dispatch 协程同步等待响应。
+func TestSyncCall(t *testing.T) {
+	mgr, game, scene := newTestEnv(t)
+	defer game.Stop()
+	defer scene.Stop()
+
+	payload, code, err := mgr.ForService(100).SyncCall(200, 1, 0, []byte("ping"), 2*time.Second)
+	if err != nil {
+		t.Fatalf("sync call: %v", err)
+	}
+	if code != envelope.CodeOK || string(payload) != "pong" {
+		t.Fatalf("unexpected sync reply: code=%d payload=%q", code, payload)
+	}
+}
+
+// TestSyncCallPanicsInDispatch 验证 dispatch 协程中调用 SyncCall 直接 panic（goid 护栏）。
+func TestSyncCallPanicsInDispatch(t *testing.T) {
+	mgr, game, scene := newTestEnv(t)
+	defer game.Stop()
+	defer scene.Stop()
+
+	panicked := make(chan any, 1)
+	game.RegisterHandler(2, func(ctx *service.Context) {
+		defer func() { panicked <- recover() }()
+		_, _, _ = ctx.Invoke().SyncCall(200, 1, 0, nil, time.Second)
+	})
+	if err := mgr.Send(100, 2, 0, nil); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	select {
+	case v := <-panicked:
+		if v == nil {
+			t.Fatal("SyncCall in dispatch goroutine should panic")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting panic")
+	}
+}
+
+// TestSyncCallTimeout 验证 SyncCall 超时返回 CodeTimeout 错误。
+func TestSyncCallTimeout(t *testing.T) {
+	mgr, game, scene := newTestEnv(t)
+	defer game.Stop()
+	defer scene.Stop()
+
+	scene.RegisterHandler(2, func(ctx *service.Context) {
+		time.Sleep(150 * time.Millisecond) // 不回包模拟超时
+	})
+	_, code, err := mgr.ForService(100).SyncCall(200, 2, 0, nil, 30*time.Millisecond)
+	if err == nil {
+		t.Fatal("want sync call timeout error")
+	}
+	if code != envelope.CodeTimeout {
+		t.Fatalf("want CodeTimeout, got %d (err=%v)", code, err)
+	}
+}

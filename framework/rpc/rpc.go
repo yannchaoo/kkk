@@ -7,6 +7,7 @@ package rpc
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -68,6 +69,15 @@ func (b *boundInvoker) Send(dstID uint64, route int32, uid int64, payload []byte
 	return b.m.send(b.srcID, dstID, route, uid, payload)
 }
 
+// SyncCall 受管制阻塞调用（spec §5.2）：仅限非 dispatch 协程（GM 工具、后台任务、启动脚本等）。
+// 在 dispatch 协程中调用直接 panic——防止把服务的串行队列卡死。
+func (b *boundInvoker) SyncCall(dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration) ([]byte, int32, error) {
+	if service.IsDispatchGoroutine() {
+		panic("rpc: SyncCall called from dispatch goroutine (use Call instead)")
+	}
+	return b.m.syncCall(b.srcID, dstID, route, uid, payload, timeout)
+}
+
 // Call 以进程代表 ID（selfID）发起调用，供非 handler 场景（如启动脚本）使用。
 func (m *Manager) Call(dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration, cb Callback) error {
 	return m.call(m.selfID, dstID, route, uid, payload, timeout, cb)
@@ -76,6 +86,36 @@ func (m *Manager) Call(dstID uint64, route int32, uid int64, payload []byte, tim
 // Send 以进程代表 ID 单向发送。
 func (m *Manager) Send(dstID uint64, route int32, uid int64, payload []byte) error {
 	return m.send(m.selfID, dstID, route, uid, payload)
+}
+
+// SyncCall 受管制阻塞调用（spec §5.2）：仅限非 dispatch 协程，在 dispatch 协程中调用即 panic。
+// 同步等待响应；目标下线/超时/非 OK 错误码返回错误（同时返回响应负载与 code 便于诊断）。
+func (m *Manager) SyncCall(dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration) ([]byte, int32, error) {
+	if service.IsDispatchGoroutine() {
+		panic("rpc: SyncCall called from dispatch goroutine (use Call instead)")
+	}
+	return m.syncCall(m.selfID, dstID, route, uid, payload, timeout)
+}
+
+func (m *Manager) syncCall(srcID, dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration) ([]byte, int32, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	type result struct {
+		payload []byte
+		code    int32
+	}
+	ch := make(chan result, 1)
+	if err := m.call(srcID, dstID, route, uid, payload, timeout, func(p []byte, code int32) {
+		ch <- result{payload: p, code: code}
+	}); err != nil {
+		return nil, 0, err
+	}
+	r := <-ch // 超时由 call 的 pending 定时器保证一定会回调 CodeTimeout
+	if r.code != envelope.CodeOK {
+		return r.payload, r.code, fmt.Errorf("rpc: sync call dst=%d route=%d failed: code=%d", dstID, route, r.code)
+	}
+	return r.payload, r.code, nil
 }
 
 func (m *Manager) call(srcID uint64, dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration, cb Callback) error {

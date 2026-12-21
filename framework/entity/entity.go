@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 )
 
@@ -48,6 +49,9 @@ type Entity struct {
 	comps  map[string]Component
 	bus    *EventBus
 	loader Loader
+	// inCross 跨服冻结标记（spec §7.4）：玩家跨服期间本服实体冻结，禁止本地落库/驱逐，
+	// 跨服只操作只读快照，结算回传后由本服解冻并以唯一写点落库。
+	inCross bool
 }
 
 // New 创建实体。
@@ -85,6 +89,37 @@ func (e *Entity) SetLoader(fn Loader) {
 	e.mu.Lock()
 	e.loader = fn
 	e.mu.Unlock()
+}
+
+// SetInCross 设置跨服冻结态（spec §7.4）。
+func (e *Entity) SetInCross(v bool) {
+	e.mu.Lock()
+	e.inCross = v
+	e.mu.Unlock()
+}
+
+// InCross 返回是否处于跨服冻结态。
+func (e *Entity) InCross() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.inCross
+}
+
+// ComponentNames 返回已加载组件名（升序快照）。
+func (e *Entity) ComponentNames() []string {
+	e.mu.Lock()
+	names := make([]string, 0, len(e.comps))
+	for n := range e.comps {
+		names = append(names, n)
+	}
+	e.mu.Unlock()
+	sort.Strings(names)
+	return names
+}
+
+// SnapshotAll 序列化当前已加载的全部组件（跨服只读快照用）。
+func (e *Entity) SnapshotAll() (map[string][]byte, error) {
+	return e.Snapshot(e.ComponentNames())
 }
 
 // LoadComponent 获取组件；不存在时经 loader 懒加载并缓存。

@@ -124,15 +124,17 @@ type Component interface {
 | broadcast | 框架内置（§5.6）                | 跨进程/跨 world 频道广播                |
 | gametab   | 自研薄层（Excel→JSON） | 策划配置，支持热更，见 §3.4 |
 
-### 3.6 定时器组件：内存定时 + 持久化定时 + 全服事件
+### 3.6 定时调度（内存调度器，不持久化）
 
-定时需求分三层，分别对应不同设施：
-
-1. **服务内内存定时器**（已有，§4.3）：`service.AfterFunc(d, f)` 到期投回 mailbox；进程重启即消失，适合场景帧、CD 计时等瞬态任务。
-2. **持久化定时任务**：需要在进程重启后依然生效的任务（如"3 天后邮件过期"、"建筑 2 小时后完工"），存 Mongo `timers` 集合 `{exec_at, target_service, op, params}`——
-   - 创建/触发都与业务写一样走 WAL 语义：先落 timers 文档再标完成，崩溃恢复后由**拥有该任务的服务**启动时扫描 `exec_at <= now` 的过期任务补执行；
-   - 触发语义为 **at-least-once**，op 执行必须幂等（与 §3.5.6 同一套纪律）。
-3. **全服事件**（每日 0 点重置、活动定时开启）：每个 world 内经 **etcd 选主**出一个 leader 服务实例（campaign + lease），由 leader 到点触发，通过广播/Call 通知本 world 各服务执行各自的重置逻辑；leader 宕机 lease 过期自动重新选主。避免"每个进程各触发一遍"导致重复发奖。
+> 结论：不做持久化定时器；跨重启的定时业务改为"可重算"。当前实现为 `framework/timer.Scheduler`（内存最小堆 + 单调度循环），支持：
+>
+> 1. **一次性**：未来某一时刻触发一次（`At`）；
+> 2. **固定间隔**：从现在起每 d 触发（`Every`）；
+> 3. **每日某时刻**：`DailyAt(hour, minute)`（如每日 5 点，间隔 24h，首次为下一个该时刻）。
+>
+> 周期任务自动推进并跳过已过期周期（不补触发）。进程重启后任务失效；需要跨重启的定时（每日重置、活动周期）应把 `next_at` 持久化到业务数据，启动时按当前时间重算下次触发点重新注册。
+>
+> **全服事件选主**：world 内由 `components/etcd.RunWithLeader`（campaign + lease）选出一个 leader，由 leader 触发全服事件（广播/Call 通知），leader 宕机 lease 过期自动重选，避免每个进程各触发一遍。
 
 ### 3.3 业务组件（Module）
 
@@ -337,8 +339,8 @@ type Service struct {
 
 1. **IO 协程不碰业务**：网络/gRPC 协程只做编解码，解出消息后立即投递 mailbox，不调用任何业务代码。
 2. **异步任务再入队**：DB/Redis 等慢操作不允许在 dispatch 协程同步阻塞，通过 `AsyncCall` 提交到工作协程池，**回调闭包作为 Message 重新投入 mailbox**，在 dispatch 协程上执行——状态修改仍然串行。编程范式为**回调风格 + 泛型 + Step 链**（选型分析见附录 C）。
-3. **定时器再入队**：`service.AfterFunc(d, f)` 到期后把 f 投入 mailbox，而不是直接在新协程执行。
-4. **编码约定**：业务代码禁止自起 goroutine 访问服务状态；框架提供的 API（AsyncCall/AfterFunc/Invoke）是唯一的并发出口，且全部回环到 mailbox。
+3. **定时调度再入队**：`timer.Scheduler`（内存最小堆）到期后经 `rpc.Send` 投递到目标服务 mailbox；任务不持久化，跨重启业务按"可重算"策略启动时重新注册。
+4. **编码约定**：业务代码禁止自起 goroutine 访问服务状态；框架提供的 API（AsyncCall / PostCallback / Invoke / SyncCall 受管制变体）是唯一的并发出口，且回调全部回环到 mailbox。
 5. **阻塞护栏**：服务间调用的唯一阻塞变体 `SyncCall` 用 `petermattis/goid` 检测协程身份，在 dispatch 协程中调用即 panic，把"阻塞串行队列"这类误用挡在开发期。
 
 > 该设计与 due v2 的 actor 实现（独立 messageQueue + taskQueue、单 dispatch 协程、防跨队列死锁）一致，实现时可直接参考 `dobyte/due/cluster/node/actor.go`。
@@ -808,39 +810,38 @@ gametab:
 ## 10. 工程结构
 
 ```
-├── framework/                 # 框架层（自研薄框架，~2500 行核心）
+├── framework/                 # 框架层（自研薄框架）
 │   ├── container/             # 组件容器与生命周期
-│   ├── service/               # actor 服务模型（mailbox/dispatch）
-│   ├── router/                # 进程内路由 + 透明分发（扁平 service_id 路由表）
-│   ├── rpc/                   # gRPC 传输桥（Transport 服务实现）
-│   ├── discovery/             # 服务发现接口 + etcd 实现（world 前缀 watch）
+│   ├── service/               # actor 服务模型（mailbox/dispatch 分片/AsyncCall）
+│   ├── router/                # 进程内路由 + 跨进程分发 + 广播转发（center）
+│   ├── transport/             # 跨进程传输（gRPC Deliver/Push）
+│   ├── rpc/                   # 异步调用 / SyncCall（goid 护栏）
+│   ├── discovery/             # 服务发现接口 + 内存实现
 │   ├── network/               # tcp/ws/kcp 统一抽象
-│   ├── protocol/              # 信封、客户端包协议
-│   ├── session/               # 会话管理与断线重连
-│   ├── broadcast/             # 频道式广播（订阅/扇出）
+│   ├── protocol/              # 客户端帧协议
+│   ├── envelope/              # 消息信封（protobuf）
+│   ├── broadcast/             # 频道式广播（fanout / center）
 │   ├── step/                  # 顺序异步流程编排（附录 C）
-│   └── task/                  # 异步任务池（AsyncCall 回调再入队）
+│   ├── entity/ store/ wal/    # 实体/组件、存储、WAL 对账
+│   ├── timer/ metrics/ token/ # 内存调度器、prometheus 指标、token
+│   ├── config/ app/ log/      # 配置热加载、装配层、日志
+│   └── msgid/                 # 消息号注册表（msgid.lock）
 ├── components/                # 基础设施组件
-│   ├── mysql/  mongo/  redis/  etcd/  metrics/ ...
-│   └── gametab/               # 策划配置组件：加载/索引/热更（§3.4）
+│   ├── mysql/ mongo/ redis/ etcd/   # 含 etcd discovery 与选主
+│   └── gametab/               # 策划配置组件：增量热更（§3.4）
 ├── services/                  # 业务服务
-│   ├── gate/
-│   ├── game/
-│   │   └── modules/           # user/ bag/ mail/ ...
-│   ├── scene/
-│   │   └── modules/           # aoi/ move/ ...
-│   └── cross/                 # "跨服 world"的业务服务（room/ arena/ rank/ ...，作为普通 world 部署）
-├── proto/                     # protobuf 定义
-│   ├── internal/              # 内部信封
-│   └── client/                # 客户端协议（option (msgid) 标注消息号）
+│   ├── gate/                  # 接入层（会话/token/去重/补发/顶号）
+│   ├── game/                  # modules/{bag,user} + player + gen/
+│   └── cross/                 # 跨服 world 业务：modules/{room,match,group,rank} + store/ + gen/
+├── proto/                     # protobuf 定义（envelope/bag/user/room/match/group/rank）
+├── gen/                       # protobuf 生成代码（tools/protogen 产物）
 ├── tools/
-│   ├── rpcgen/                # 方法路由代码生成：扫导出接口 → 消息号/stub/注册胶水/名称表（§5.4）
-│   ├── protoc-gen-msgid/      # 客户端消息号生成（与 rpcgen 共用 msgid.lock 注册表）
+│   ├── rpcgen/                # 扫 api.go 导出接口 → 消息号/stub/注册胶水/可读名校验
+│   └── protogen/              # proto → pb/grpc（protocompile，无需 protoc/buf）
 ├── data/
-│   └── tables/                # 策划配置 JSON（hero.json / item.json / version.json）
-├── cmd/
-│   └── server/main.go         # 入口：读配置 → 装组件 → 起服务
-└── etc/                       # 配置文件
+│   └── tables/                # 策划配置 JSON
+├── cmd/                       # server / gate-demo / cross-demo / m4-demo / loadtest
+└── etc/                       # node.yaml
 ```
 
 ---
@@ -878,6 +879,8 @@ gametab:
 ---
 
 ## 12. 待定问题（Open Questions）
+
+> 以下 13 项已在 `spec/spec.md` §14 给出结论与落地实现说明（压测、跨服存储/匹配/编组、广播 center 模式、大表增量加载、WAL 选主、`Instances` world 过滤、双写一致性、lease 自愈、可读名校验等），此处保留设计期原始记录。
 
 1. **压测验证**：2000 玩家模型下（假设人均 5~10 msg/s 上行 + 场景内广播）需要一次原型压测，验证 mailbox 容量、单 dispatch 协程 CPU 占用、GC 表现。建议在框架骨架完成后第一个做。
 2. **跨服 world 数据存储**：跨服排行（rank）用 Redis ZSET 还是 Mongo？跨服房间状态是否需要持久化（断线后战场恢复）？多个跨服 world 并存时存储是独立实例还是共享集群按 world 分 db？待具体玩法确定。

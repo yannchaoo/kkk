@@ -3,6 +3,7 @@ package player
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -220,5 +221,70 @@ func TestEvictIdle(t *testing.T) {
 	}
 	if _, ok := mgr.Get(1); ok {
 		t.Fatal("should be evicted after idle")
+	}
+}
+
+// TestInCrossFreeze 验证跨服冻结态（spec §7.4）：生成快照、冻结期间禁止写/落库/驱逐，
+// 解冻后恢复写入。
+func TestInCrossFreeze(t *testing.T) {
+	ctx := context.Background()
+	mgr, _ := newTestManager()
+
+	if err := mgr.AddGold(ctx, 1, 40, "pre1"); err != nil {
+		t.Fatal(err)
+	}
+	snapBytes, err := mgr.EnterCross(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.InCross(1) {
+		t.Fatal("player should be in_cross")
+	}
+
+	// 快照是可读的只读副本：uid + 当前已加载组件（钱包金币）。
+	var snap CrossSnapshot
+	if err := json.Unmarshal(snapBytes, &snap); err != nil {
+		t.Fatalf("snapshot json: %v", err)
+	}
+	if snap.UID != 1 {
+		t.Fatalf("snapshot uid want 1, got %d", snap.UID)
+	}
+	raw, ok := snap.Components["wallet"]
+	if !ok || !strings.Contains(string(raw), `"gold":40`) {
+		t.Fatalf("snapshot wallet missing gold: %s", string(raw))
+	}
+
+	// 冻结期间：写操作、落库、卸载、驱逐全部被拒绝。
+	if err := mgr.AddGold(ctx, 1, 10, "frozen1"); err != ErrInCross {
+		t.Fatalf("AddGold while frozen want ErrInCross, got %v", err)
+	}
+	e, _ := mgr.GetLoaded(1)
+	if e == nil {
+		t.Fatal("frozen entity should stay loaded")
+	}
+	if err := mgr.Flush(ctx, e); err != ErrInCross {
+		t.Fatalf("Flush while frozen want ErrInCross, got %v", err)
+	}
+	if err := mgr.Unload(ctx, 1); err != ErrInCross {
+		t.Fatalf("Unload while frozen want ErrInCross, got %v", err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if n := mgr.EvictIdle(ctx, 0); n != 0 {
+		t.Fatalf("frozen entity should not be evicted, evicted=%d", n)
+	}
+	if g, _ := mgr.Gold(ctx, 1); g != 40 {
+		t.Fatalf("frozen gold should stay 40, got %d", g)
+	}
+
+	// 解冻后可正常发奖落库。
+	mgr.ExitCross(1)
+	if mgr.InCross(1) {
+		t.Fatal("player should not be in_cross after ExitCross")
+	}
+	if err := mgr.AddGold(ctx, 1, 10, "after1"); err != nil {
+		t.Fatalf("AddGold after exit: %v", err)
+	}
+	if g, _ := mgr.Gold(ctx, 1); g != 50 {
+		t.Fatalf("gold want 50, got %d", g)
 	}
 }

@@ -51,6 +51,9 @@ func New() *Container {
 	}
 }
 
+// GetComponent 按名字获取已注册组件。
+func (c *Container) GetComponent(name string) (Component, bool) { return c.get(name) }
+
 // Add 注册组件（按顺序）。同名组件重复注册返回错误。
 func (c *Container) Add(comp Component) error {
 	c.mu.Lock()

@@ -49,8 +49,9 @@ type Discovery interface {
 	List() []Info
 	// ListWorld 返回指定 world 的服务实例（跨服发现用）。
 	ListWorld(world int64) []Info
-	// Instances 返回指定服务名的所有实例（可跨 world，用于区分同名服务）。
-	Instances(name string) []Info
+	// Instances 返回指定服务名的实例：world != 0 时只返回该 world（区分跨 world 同名服务，
+	// spec §14.10）；world == 0 表示不限 world（全部）。
+	Instances(name string, world int64) []Info
 	// WatchWorlds 持续监听服务实例变更（跨 world 发现）。worlds 为空表示监听全部；
 	// fn 在后台 goroutine 调用，ctx 取消后停止。
 	WatchWorlds(ctx context.Context, worlds []int64, fn func(WorldEvent)) error
@@ -133,13 +134,13 @@ func (d *Memory) ListWorld(world int64) []Info {
 	return out
 }
 
-// Instances 返回指定服务名的所有实例。
-func (d *Memory) Instances(name string) []Info {
+// Instances 返回指定服务名的实例（world != 0 时仅该 world；world == 0 不限）。
+func (d *Memory) Instances(name string, world int64) []Info {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	var out []Info
 	for _, info := range d.m {
-		if info.Name == name {
+		if info.Name == name && (world == 0 || info.World == world) {
 			out = append(out, info)
 		}
 	}

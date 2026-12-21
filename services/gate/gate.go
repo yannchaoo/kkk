@@ -25,10 +25,11 @@ type Config struct {
 	GameID      uint64            // 目标 game service_id
 	Addr        string            // 兼容旧配置：Listen 为空时作为 tcp 地址
 	Listen      map[string]string // 协议 -> 监听地址：{"tcp":..., "ws":..., "kcp":...}
-	Shards      int               // dispatch 分片数（响应回调/写回按 uid 并行）
-	SessionTTL  time.Duration     // offline 会话保留时长，默认 120s
-	CallTimeout time.Duration     // 上行转发超时，默认 5s
-	IdleTimeout time.Duration     // 连接空闲超时，0 不启用
+	Shards       int               // dispatch 分片数（响应回调/写回按 uid 并行）
+	SessionTTL   time.Duration     // offline 会话保留时长，默认 120s
+	ReplayBuffer int               // 上行去重窗口 & 下行补发缓冲容量，默认 256
+	CallTimeout  time.Duration     // 上行转发超时，默认 5s
+	IdleTimeout  time.Duration     // 连接空闲超时，0 不启用
 }
 
 // Gate 接入服务。
@@ -50,10 +51,14 @@ func New(cfg Config) *Gate {
 		cfg.CallTimeout = 5 * time.Second
 	}
 	svc := service.NewService("gate", cfg.GateID, service.WithShards(cfg.Shards))
+	sessions := NewSessionManager(cfg.GateID, cfg.SessionTTL)
+	if cfg.ReplayBuffer > 0 {
+		sessions.SetBuffer(cfg.ReplayBuffer, cfg.ReplayBuffer)
+	}
 	g := &Gate{
 		cfg:      cfg,
 		svc:      svc,
-		sessions: NewSessionManager(cfg.GateID, cfg.SessionTTL),
+		sessions: sessions,
 		quit:     make(chan struct{}),
 	}
 	// game -> gate 的内部消息：踢下线。
@@ -108,8 +113,11 @@ func (g *Gate) Stop() error {
 	return err
 }
 
+// gateLabel 指标标签：gate 的 service_id。
+func (g *Gate) gateLabel() string { return fmt.Sprint(g.cfg.GateID) }
+
 func (g *Gate) onConnect(conn network.Conn) {
-	metrics.GateConnections.WithLabelValues(fmt.Sprint(g.cfg.GateID)).Inc()
+	metrics.GateConnections.WithLabelValues(g.gateLabel()).Inc()
 	log.Info.Printf("gate: conn from %s", conn.RemoteAddr())
 	go g.readLoop(conn)
 }
@@ -122,6 +130,7 @@ func (g *Gate) readLoop(conn network.Conn) {
 			g.onDisconnect(conn)
 			return
 		}
+		metrics.GateBytes.WithLabelValues(g.gateLabel(), "rx").Add(float64(len(data)))
 		frame, err := protocol.DecodeFrame(data)
 		if err != nil {
 			log.Warn.Printf("gate: bad frame from %s: %v", conn.RemoteAddr(), err)
@@ -202,7 +211,7 @@ func (g *Gate) handleLogin(conn network.Conn, frame *protocol.Frame) {
 }
 
 func (g *Gate) onDisconnect(conn network.Conn) {
-	metrics.GateConnections.WithLabelValues(fmt.Sprint(g.cfg.GateID)).Dec()
+	metrics.GateConnections.WithLabelValues(g.gateLabel()).Dec()
 	sess := g.sessions.Detach(conn)
 	if sess != nil {
 		log.Info.Printf("gate: uid %d disconnected (session kept offline)", sess.UID())
@@ -237,6 +246,8 @@ func (g *Gate) writeToClient(sess *Session, route int32, payload []byte, code in
 	sess.RecordSend(seq, data)
 	if err := conn.Write(data); err != nil {
 		log.Warn.Printf("gate: write to uid %d failed: %v", sess.UID(), err)
+	} else {
+		metrics.GateBytes.WithLabelValues(g.gateLabel(), "tx").Add(float64(len(data)))
 	}
 }
 
@@ -245,6 +256,8 @@ func (g *Gate) writeError(conn network.Conn, route int32, seq int64, code int32)
 	data := (&protocol.Frame{Route: route, Seq: seq, Payload: encodeDown(code, nil)}).Encode()
 	if err := conn.Write(data); err != nil {
 		log.Warn.Printf("gate: write error frame failed: %v", err)
+	} else {
+		metrics.GateBytes.WithLabelValues(g.gateLabel(), "tx").Add(float64(len(data)))
 	}
 }
 

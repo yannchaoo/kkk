@@ -13,6 +13,8 @@ type Invoker interface {
 	Call(dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration, cb func(payload []byte, code int32)) error
 	// Send 单向发送，尽力投递。
 	Send(dstID uint64, route int32, uid int64, payload []byte) error
+	// SyncCall 受管制阻塞变体：仅限非 dispatch 协程使用，在 dispatch 协程中调用即 panic（spec §5.2）。
+	SyncCall(dstID uint64, route int32, uid int64, payload []byte, timeout time.Duration) ([]byte, int32, error)
 }
 
 // Source 标识消息来源，决定 mailbox 满时的背压策略（spec §4.3）。
@@ -39,6 +41,8 @@ const (
 type Message struct {
 	Env    *envelope.Envelope
 	Source Source
+	// fn 内部回调（AsyncCall 结果等，SourceCallback）：在 dispatch 协程串行执行。
+	fn func()
 }
 
 // Context 业务 handler 的上下文，在目标 Service 的 dispatch 协程内使用。

@@ -19,6 +19,15 @@ type NodeConfig struct {
 	MySQL      MySQLConfig   `yaml:"mysql"`
 	Gametab    GametabConfig `yaml:"gametab"`
 	Metrics    MetricsConfig `yaml:"metrics"`
+	Broadcast  BroadcastConfig `yaml:"broadcast"`
+}
+
+// BroadcastConfig 频道广播配置（spec §5.6）。
+type BroadcastConfig struct {
+	// CenterAddr 广播中心地址（对应 center 进程的 process.grpc_addr）。
+	// 空 = 未部署 center，各进程直接 fanout；填本进程地址 = 本进程是中心；
+	// 填其他进程地址 = 广播先发给中心，由中心统一转发。
+	CenterAddr string `yaml:"center_addr"`
 }
 
 // MetricsConfig prometheus 指标端点配置。
@@ -49,6 +58,15 @@ type ServiceConfig struct {
 	Shards       int               `yaml:"shards"` // dispatch 分片数（默认 1）
 	SessionTTL   string            `yaml:"session_ttl"`
 	ReplayBuffer int               `yaml:"replay_buffer"`
+	// Requires 该服务依赖的基础设施组件名；缺组件在启动校验期 fail-fast（spec §10）。
+	Requires []string `yaml:"requires"`
+}
+
+// knownComponents 可声明的组件名集合：log/mongo/redis/mysql/etcd/gametab 是容器加载的
+// 基础设施组件；config/broadcast/metrics/timer 为 app 内置组件（无独立实例，声明即视为已加载）。
+var knownComponents = map[string]bool{
+	"log": true, "mongo": true, "redis": true, "mysql": true, "etcd": true, "gametab": true,
+	"config": true, "broadcast": true, "metrics": true, "timer": true,
 }
 
 // EtcdConfig etcd 连接配置。
@@ -107,6 +125,11 @@ func (c *NodeConfig) Validate() error {
 	if c.Process.GRPCAddr == "" {
 		return fmt.Errorf("config: process.grpc_addr required")
 	}
+	for _, comp := range c.Components {
+		if !knownComponents[comp] {
+			return fmt.Errorf("config: unknown component %q", comp)
+		}
+	}
 	seen := make(map[uint64]string)
 	for _, w := range c.Worlds {
 		if w.ID == 0 {
@@ -123,6 +146,15 @@ func (c *NodeConfig) Validate() error {
 				return fmt.Errorf("config: duplicate service_id %d (%q and %q)", s.ID, prev, s.Name)
 			}
 			seen[s.ID] = s.Name
+			// 组件依赖 fail-fast：服务声明依赖的组件必须在 components 中加载（spec §10）。
+			for _, req := range s.Requires {
+				if !knownComponents[req] {
+					return fmt.Errorf("config: service %q requires unknown component %q", s.Name, req)
+				}
+				if !c.HasComponent(req) {
+					return fmt.Errorf("config: service %q (id %d) requires component %q not loaded", s.Name, s.ID, req)
+				}
+			}
 		}
 	}
 	return nil

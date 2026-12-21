@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package cross.match;
+
+option go_package = "github.com/kkk/gameserver/gen/match;matchpb";
+
+// EnqueueReq 加入匹配队列（准入校验：本服快照 uid 必须与请求一致、版本号必填）。
+message EnqueueReq {
+  int64 uid           = 1;
+  int32 mode          = 2; // 玩法/模式
+  int32 score         = 3; // 匹配分（战力/段位）
+  bytes snapshot      = 4; // 本服快照（CrossSnapshot JSON，跨服只读副本）
+  int32 table_version = 5; // 策划表版本（跨服开局版本对齐）
+}
+
+message EnqueueResp {
+  int64 ticket_id = 1;
+  bool  queued    = 2;
+}
+
+// PollReq 查询匹配结果（可能由本次调用触发配对）。
+message PollReq {
+  int64 uid           = 1;
+  int32 mode          = 2;
+  int32 table_version = 3;
+}
+
+message PollResp {
+  int64         room_id = 1; // 匹配成功分配的房间号（0=未匹配）
+  bool          matched = 2;
+  repeated int64 players = 3;
+}

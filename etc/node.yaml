@@ -22,6 +22,7 @@ worlds:
         name: game
         mailbox_size: 8096
         shards: 4
+        requires: [mongo]
       - id: 1000003
         name: scene
         mailbox_size: 8096
@@ -51,3 +52,8 @@ gametab:
 
 metrics:
   addr: 127.0.0.1:9090
+
+# 频道广播中心（spec §5.6）：留空 = 直接 fanout；部署 center 时填 center 的 grpc_addr，
+# 并让 center 进程填自己的 grpc_addr。
+broadcast:
+  center_addr: ""

@@ -9,6 +9,9 @@ import (
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/service"
 	"google.golang.org/protobuf/proto"
+	group "github.com/kkk/gameserver/services/cross/modules/group"
+	match "github.com/kkk/gameserver/services/cross/modules/match"
+	rank "github.com/kkk/gameserver/services/cross/modules/rank"
 	room "github.com/kkk/gameserver/services/cross/modules/room"
 )
 
@@ -24,6 +27,211 @@ func (c *CrossClient) To(id uint64) *CrossRemote { return &CrossRemote{invoker: 
 type CrossRemote struct {
 	invoker service.Invoker
 	id      uint64
+}
+
+func (r *CrossRemote) Group() *CrossGroupClient { return &CrossGroupClient{invoker: r.invoker, id: r.id} }
+
+type CrossGroupClient struct {
+	invoker service.Invoker
+	id      uint64
+}
+
+func (c *CrossGroupClient) CreateGroup(req *group.CreateGroupReq, cb func(*group.CreateGroupResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteGroupCreateGroup, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp group.CreateGroupResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
+}
+
+func (c *CrossGroupClient) JoinGroup(req *group.JoinGroupReq, cb func(*group.JoinGroupResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteGroupJoinGroup, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp group.JoinGroupResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
+}
+
+func (c *CrossGroupClient) LeaveGroup(req *group.LeaveGroupReq, cb func(*group.LeaveGroupResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteGroupLeaveGroup, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp group.LeaveGroupResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
+}
+
+func (c *CrossGroupClient) GetGroup(req *group.GetGroupReq, cb func(*group.GetGroupResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteGroupGetGroup, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp group.GetGroupResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
+}
+
+func (r *CrossRemote) Match() *CrossMatchClient { return &CrossMatchClient{invoker: r.invoker, id: r.id} }
+
+type CrossMatchClient struct {
+	invoker service.Invoker
+	id      uint64
+}
+
+func (c *CrossMatchClient) Enqueue(req *match.EnqueueReq, cb func(*match.EnqueueResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteMatchEnqueue, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp match.EnqueueResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
+}
+
+func (c *CrossMatchClient) Poll(req *match.PollReq, cb func(*match.PollResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteMatchPoll, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp match.PollResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
+}
+
+func (r *CrossRemote) Rank() *CrossRankClient { return &CrossRankClient{invoker: r.invoker, id: r.id} }
+
+type CrossRankClient struct {
+	invoker service.Invoker
+	id      uint64
+}
+
+func (c *CrossRankClient) ReportScore(req *rank.ReportScoreReq, cb func(*rank.ReportScoreResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteRankReportScore, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp rank.ReportScoreResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
+}
+
+func (c *CrossRankClient) QueryRank(req *rank.QueryRankReq, cb func(*rank.QueryRankResp, error)) {
+	payload, err := encode(req)
+	if err != nil {
+		cb(nil, err)
+		return
+	}
+	err = c.invoker.Call(c.id, RouteRankQueryRank, 0, payload, defaultTimeout, func(data []byte, code int32) {
+		if code != envelope.CodeOK {
+			cb(nil, codeError(code))
+			return
+		}
+		var resp rank.QueryRankResp
+		if err := decode(data, &resp); err != nil {
+			cb(nil, err)
+			return
+		}
+		cb(&resp, nil)
+	})
+	if err != nil {
+		cb(nil, err)
+	}
 }
 
 func (r *CrossRemote) Room() *CrossRoomClient { return &CrossRoomClient{invoker: r.invoker, id: r.id} }

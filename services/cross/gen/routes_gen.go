@@ -4,6 +4,14 @@ package gen
 
 // 消息号常量，由 msgid.lock 分配，已分配号永不回收。
 const (
+	RouteGroupCreateGroup int32 = 7 // cross.group.CreateGroup
+	RouteGroupJoinGroup int32 = 8 // cross.group.JoinGroup
+	RouteGroupLeaveGroup int32 = 9 // cross.group.LeaveGroup
+	RouteGroupGetGroup int32 = 10 // cross.group.GetGroup
+	RouteMatchEnqueue int32 = 11 // cross.match.Enqueue
+	RouteMatchPoll int32 = 12 // cross.match.Poll
+	RouteRankReportScore int32 = 13 // cross.rank.ReportScore
+	RouteRankQueryRank int32 = 14 // cross.rank.QueryRank
 	RouteRoomEnterRoom int32 = 5 // cross.room.EnterRoom
 	RouteRoomSettle int32 = 6 // cross.room.Settle
 )

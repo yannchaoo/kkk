@@ -4,13 +4,26 @@ package service
 
 import (
 	"errors"
+	"sort"
 	"sync"
 	"time"
+
+	"github.com/petermattis/goid"
 
 	"github.com/kkk/gameserver/framework/envelope"
 	"github.com/kkk/gameserver/framework/log"
 	"github.com/kkk/gameserver/framework/metrics"
 )
+
+// dispatchGoids 记录当前进程所有 dispatch 协程的 goroutine ID，
+// 用于 SyncCall 的阻塞护栏（spec §5.2：dispatch 协程里禁止阻塞调用）。
+var dispatchGoids sync.Map // goroutine id -> struct{}
+
+// IsDispatchGoroutine 当前 goroutine 是否是某个服务的 dispatch 协程。
+func IsDispatchGoroutine() bool {
+	_, ok := dispatchGoids.Load(goid.Get())
+	return ok
+}
 
 // DefaultMailboxSize 默认 mailbox 容量（spec：统一调大到 8096）。
 const DefaultMailboxSize = 8096
@@ -101,7 +114,21 @@ func (s *Service) ID() uint64 { return s.id }
 
 // RegisterHandler 注册消息号对应的处理函数。
 func (s *Service) RegisterHandler(route int32, h Handler) {
+	s.mu.Lock()
 	s.handlers[route] = h
+	s.mu.Unlock()
+}
+
+// Routes 返回已注册的消息号（升序快照）。
+func (s *Service) Routes() []int32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]int32, 0, len(s.handlers))
+	for r := range s.handlers {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
 
 // AddModule 挂载业务模块并初始化。
@@ -158,7 +185,7 @@ func (s *Service) Stop() {
 // Deliver 投递一条消息到 mailbox（非阻塞，满时按来源分级，spec §4.3）。
 // 按 uid 路由到分片，同一 uid 固定分片保证串行。
 func (s *Service) Deliver(msg *Message) error {
-	mb := s.mailboxFor(msg.Env.UID)
+	mb := s.mailboxFor(msgUID(msg))
 	select {
 	case mb <- msg:
 		return nil
@@ -205,8 +232,28 @@ func (s *Service) Deliver(msg *Message) error {
 	}
 }
 
+func msgUID(msg *Message) int64 {
+	if msg.Env == nil {
+		return 0
+	}
+	return msg.Env.UID
+}
+
+// PostCallback 把 fn 作为 SourceCallback 消息投回本服务 mailbox，在 dispatch 协程串行执行。
+// 用于 AsyncCall 等后台任务完成后把续作重新入队，保证状态修改只发生在 dispatch 协程。
+func (s *Service) PostCallback(fn func()) error {
+	return s.Deliver(&Message{
+		Env:    &envelope.Envelope{},
+		Source: SourceCallback,
+		fn:     fn,
+	})
+}
+
 func (s *Service) dispatchLoop(idx int) {
 	defer s.wg.Done()
+	gid := goid.Get()
+	dispatchGoids.Store(gid, struct{}{})
+	defer dispatchGoids.Delete(gid)
 	mb := s.mailboxes[idx]
 	for {
 		select {
@@ -227,10 +274,16 @@ func (s *Service) safeDispatch(msg *Message) {
 	}()
 	defer func() {
 		if r := recover(); r != nil {
+			var route int32
+			var trace uint64
+			var uid int64
+			if msg.Env != nil {
+				route, trace, uid = msg.Env.Route, msg.Env.TraceID, msg.Env.UID
+			}
 			log.Error.Printf("service %s(%d) handler panic: %v (route=%d trace=%d uid=%d)",
-				s.name, s.id, r, msg.Env.Route, msg.Env.TraceID, msg.Env.UID)
+				s.name, s.id, r, route, trace, uid)
 			// Call 场景回 ErrInternal，避免调用方挂起直至超时。
-			if msg.Source == SourceCall && s.sendReply != nil {
+			if msg.Env != nil && msg.Source == SourceCall && s.sendReply != nil {
 				s.sendReply(&envelope.Envelope{
 					Kind:      envelope.KindReply,
 					SrcID:     s.id,
@@ -244,6 +297,12 @@ func (s *Service) safeDispatch(msg *Message) {
 			}
 		}
 	}()
+
+	// 内部回调（AsyncCall 续作）：在 dispatch 协程串行执行。
+	if msg.fn != nil {
+		msg.fn()
+		return
+	}
 
 	// 响应消息交给 RPC 层按 Seq 配对 pending。
 	if msg.Source == SourceReply {

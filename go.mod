@@ -8,6 +8,7 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/gorilla/websocket v1.5.3
+	github.com/petermattis/goid v0.0.0-20261217195242-a75ce129392c
 	github.com/prometheus/client_golang v1.25.0
 	github.com/redis/go-redis/v9 v9.24.0
 	github.com/xtaci/kcp-go/v5 v5.7.11

@@ -24,6 +24,10 @@ type Router struct {
 	disc  discovery.Discovery
 	trans transport.Transport
 
+	// broadcastCenter 广播中心地址（spec §5.6）：非空且不等于 selfAddr 时，
+	// 本进程的广播先发给中心，由中心统一转发；等于 selfAddr 表示本进程是中心。
+	broadcastCenter string
+
 	mu    sync.RWMutex
 	local map[uint64]*service.Service // service_id -> 本进程服务
 	order []*service.Service          // 注册顺序（停机时逆序停止）
@@ -63,6 +67,18 @@ func (r *Router) SetInvokerBinder(fn func(uint64) service.Invoker) { r.invokerBi
 
 // SetBroadcastHandler 注入跨进程广播处理函数（由 broadcast 层调用）。
 func (r *Router) SetBroadcastHandler(fn func(*envelope.Envelope)) { r.broadcastHandler = fn }
+
+// SetBroadcastCenter 设置广播中心地址（spec §5.6）。空 = 未部署 center（直接 fanout）；
+// 等于本进程地址 = 本进程是中心；其他值 = 广播先发给该中心统一转发。
+func (r *Router) SetBroadcastCenter(addr string) { r.broadcastCenter = addr }
+
+// broadcastCenterAddr 返回广播中心地址。
+func (r *Router) broadcastCenterAddr() string { return r.broadcastCenter }
+
+// isBroadcastCenter 本进程是否承担广播中心职责。
+func (r *Router) isBroadcastCenter() bool {
+	return r.broadcastCenter != "" && r.broadcastCenter == r.selfAddr
+}
 
 // Start 启动 transport 监听。
 func (r *Router) Start() error {
@@ -135,9 +151,26 @@ func (r *Router) Deliver(env *envelope.Envelope) error {
 	return r.trans.Send(info.Addr, env)
 }
 
-// Broadcast 跨进程广播：向所有其他进程 addr 各发一条（消息量 = 进程数，按 addr 去重）。
+// Broadcast 跨进程广播（spec §5.6）：
+//   - 未部署 center：直接向所有其他进程 fanout（消息量 = 进程数，按 addr 去重）；
+//   - 部署了 center 且本进程不是中心：只发给 center，由 center 统一转发；
+//   - 本进程是中心：直接 fanout 给所有其他进程。
 func (r *Router) Broadcast(env *envelope.Envelope) {
+	if c := r.broadcastCenterAddr(); c != "" && c != r.selfAddr {
+		if err := r.trans.Send(c, env); err != nil {
+			log.Warn.Printf("broadcast channel=%s send to center %s failed: %v", env.Channel, c, err)
+		}
+		return
+	}
+	r.fanout(env, "")
+}
+
+// fanout 向除自身/排除地址外的所有进程发送广播（按 addr 去重）。
+func (r *Router) fanout(env *envelope.Envelope, excludeAddr string) {
 	seen := map[string]struct{}{r.selfAddr: {}}
+	if excludeAddr != "" {
+		seen[excludeAddr] = struct{}{}
+	}
 	for _, info := range r.disc.List() {
 		if _, ok := seen[info.Addr]; ok {
 			continue
@@ -159,8 +192,17 @@ func (r *Router) deliverReply(resp *envelope.Envelope) {
 // onTransportMessage 收到跨进程 Envelope 时：广播走 broadcastHandler，其余按 DstID 投递。
 func (r *Router) onTransportMessage(env *envelope.Envelope) {
 	if env.Kind == envelope.KindBroadcast && env.DstID == 0 {
+		// 本进程 local fanout。
 		if r.broadcastHandler != nil {
 			r.broadcastHandler(env)
+		}
+		// 广播中心：收到成员的广播后统一转发给其余进程（排除来源，避免回环重复）。
+		if r.isBroadcastCenter() {
+			exclude := ""
+			if info, ok := r.disc.Get(env.SrcID); ok {
+				exclude = info.Addr
+			}
+			r.fanout(env, exclude)
 		}
 		return
 	}

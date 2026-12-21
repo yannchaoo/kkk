@@ -18,7 +18,8 @@ var poolUserLogin = sync.Pool{New: func() any { return new(user.LoginReq) }}
 var poolUserLogout = sync.Pool{New: func() any { return new(user.LogoutReq) }}
 
 // RegisterGame 把 game 服务所有模块导出接口注册到 service。
-func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
+// 返回错误用于启动期可读名一致性校验（spec §14.13）：运行时服务名须与生成时服务名一致。
+func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) error {
 	s.RegisterHandler(RouteBagQueryItem, func(ctx *service.Context) {
 		req := poolBagQueryItem.Get().(*bag.QueryItemReq)
 		*req = bag.QueryItemReq{}
@@ -107,5 +108,6 @@ func RegisterGame(s *service.Service, bagAPI bag.BagAPI, userAPI user.UserAPI) {
 		}
 		ctx.Reply(payload, envelope.CodeOK)
 	})
+	return ValidateRouteNames(s.Name(), s.Routes())
 }
 

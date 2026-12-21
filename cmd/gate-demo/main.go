@@ -60,7 +60,9 @@ func spawnGame(cfg *config.ServiceConfig, _ *config.WorldConfig, _ *app.App) (*s
 	svc := service.NewService(cfg.Name, cfg.ID,
 		service.WithMailboxSize(mailboxSize(cfg.MailboxSize)),
 		service.WithShards(cfg.Shards))
-	gen.RegisterGame(svc, bag.NewBagModule(), user.NewUserModule(cfg.ID, secret))
+	if err := gen.RegisterGame(svc, bag.NewBagModule(), user.NewUserModule(cfg.ID, secret)); err != nil {
+		return nil, nil, err
+	}
 	return svc, nil, nil
 }
 
@@ -71,12 +73,13 @@ func spawnGate(cfg *config.ServiceConfig, _ *config.WorldConfig, a *app.App) (*s
 		return nil, nil, fmt.Errorf("app: game service not configured")
 	}
 	g := gate.New(gate.Config{
-		GateID:      cfg.ID,
-		GameID:      gameCfg.ID,
-		Listen:      cfg.Listen, // 三协议：tcp/ws/kcp
-		Shards:      cfg.Shards,
-		SessionTTL:  parseDuration(cfg.SessionTTL, 120*time.Second),
-		CallTimeout: 3 * time.Second,
+		GateID:       cfg.ID,
+		GameID:       gameCfg.ID,
+		Listen:       cfg.Listen, // 三协议：tcp/ws/kcp
+		Shards:       cfg.Shards,
+		SessionTTL:   parseDuration(cfg.SessionTTL, 120*time.Second),
+		ReplayBuffer: cfg.ReplayBuffer,
+		CallTimeout:  3 * time.Second,
 	})
 	return g.Service(), g, nil
 }

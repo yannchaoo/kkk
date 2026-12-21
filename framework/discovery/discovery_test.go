@@ -29,13 +29,22 @@ func TestInstances(t *testing.T) {
 	_ = d.Register(Info{ID: 2, Name: "game", Addr: "b", World: 2})
 	_ = d.Register(Info{ID: 3, Name: "room", Addr: "c", World: 1})
 
-	if got := d.Instances("game"); len(got) != 2 {
-		t.Fatalf("game want 2, got %d", len(got))
+	if got := d.Instances("game", 0); len(got) != 2 {
+		t.Fatalf("game all worlds want 2, got %d", len(got))
 	}
-	if got := d.Instances("room"); len(got) != 1 {
+	if got := d.Instances("game", 1); len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("game world 1 want id 1, got %+v", got)
+	}
+	if got := d.Instances("game", 2); len(got) != 1 || got[0].ID != 2 {
+		t.Fatalf("game world 2 want id 2, got %+v", got)
+	}
+	if got := d.Instances("room", 0); len(got) != 1 {
 		t.Fatalf("room want 1, got %d", len(got))
 	}
-	if got := d.Instances("none"); len(got) != 0 {
+	if got := d.Instances("game", 9); len(got) != 0 {
+		t.Fatalf("game world 9 want 0, got %d", len(got))
+	}
+	if got := d.Instances("none", 0); len(got) != 0 {
 		t.Fatalf("none want 0, got %d", len(got))
 	}
 }

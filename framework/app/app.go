@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/kkk/gameserver/components/etcd"
@@ -53,13 +54,16 @@ type App struct {
 	RPC       *rpc.Manager
 	Broadcast *broadcast.Broadcaster
 
-	disc      discovery.Discovery
-	discOwned bool // discovery 由 app 创建（需负责关闭）
-	sched      *timer.Scheduler
-	cancel     context.CancelFunc
-	configStop func()
-	services  []*service.Service
-	extras    map[string]any
+	ctx         context.Context
+	disc        discovery.Discovery
+	discOwned   bool // discovery 由 app 创建（需负责关闭）
+	sched       *timer.Scheduler
+	cancel      context.CancelFunc
+	configStop  func()
+	watchMu     sync.Mutex
+	watchCancel context.CancelFunc // 当前 watch_worlds 监听的取消函数（热重载时重建）
+	services    []*service.Service
+	extras      map[string]any
 }
 
 // Run 装配并启动应用。
@@ -82,6 +86,14 @@ func Run(opts Options) (*App, error) {
 		}
 		if err := cont.Start(); err != nil {
 			return nil, fmt.Errorf("app: start components: %w", err)
+		}
+		// etcd 信号接线：etcd client 启动后，gametab 监听 /gametab/signal 触发热更。
+		if cfg.Gametab.EtcdSignal && etcdComp != nil && etcdComp.Client() != nil {
+			if comp, ok := cont.GetComponent("gametab"); ok {
+				if gt, ok := comp.(*gametab.Gametab); ok {
+					gt.EnableEtcdSignal(etcdComp.Client(), gametab.DefaultSignalKey)
+				}
+			}
 		}
 	}
 
@@ -110,6 +122,7 @@ func Run(opts Options) (*App, error) {
 
 	// 4. 路由 / 调用 / 广播。
 	r := router.New(cfg.Process.ID, cfg.Process.GRPCAddr, disc, trans)
+	r.SetBroadcastCenter(cfg.Broadcast.CenterAddr) // 空 = 直接 fanout；非空 = 中心统一转发
 	mgr := rpc.NewManager(r)
 	bc := broadcast.New(r)
 
@@ -127,6 +140,7 @@ func Run(opts Options) (*App, error) {
 	// 生命周期 ctx（timer 等后台任务的取消源）。
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
+	a.ctx = ctx
 
 	// 内存定时调度器（支持未来某刻触发 / 固定间隔 / 每日某点）。
 	a.sched = timer.NewScheduler(func(t *timer.Timer) {
@@ -168,25 +182,17 @@ func Run(opts Options) (*App, error) {
 	// 7. 启动定时调度器与 metrics 端点。
 	go a.sched.Run(ctx)
 
-	// 8. 跨 world 发现：按 world.watch_worlds 监听其他 world 的服务变更。
-	for i := range cfg.Worlds {
-		if worlds := cfg.Worlds[i].WatchWorlds; len(worlds) > 0 {
-			if err := disc.WatchWorlds(ctx, worlds, func(ev discovery.WorldEvent) {
-				log.Info.Printf("discovery: world %d service %d(%s) added=%v",
-					ev.World, ev.Info.ID, ev.Info.Name, ev.Added)
-			}); err != nil {
-				log.Warn.Printf("app: watch worlds %v: %v", worlds, err)
-			}
-		}
-	}
+	// 8. 跨 world 发现：按 world.watch_worlds 监听其他 world 的服务变更（配置热更后重建）。
+	a.applyWatchWorlds(cfg)
 	if cfg.Metrics.Addr != "" {
 		go serveMetrics(cfg.Metrics.Addr)
 	}
 
-	// 9. 配置热加载：文件变化后重新解析，成功则原子替换 a.Cfg。
+	// 9. 配置热加载：文件变化后重新解析，成功则原子替换 a.Cfg，并重建 watch_worlds 监听。
 	if opts.ConfigPath != "" {
 		stop, werr := config.Watch(opts.ConfigPath, func(newCfg *config.NodeConfig) {
 			a.Cfg = newCfg
+			a.applyWatchWorlds(newCfg)
 			log.Info.Printf("app: config reloaded (process=%s, worlds=%d)", newCfg.Process.Name, len(newCfg.Worlds))
 		})
 		if werr != nil {
@@ -198,6 +204,42 @@ func Run(opts Options) (*App, error) {
 
 	log.Info.Printf("app: %q started (%d services, discovery=%T)", cfg.Process.Name, len(a.services), disc)
 	return a, nil
+}
+
+// applyWatchWorlds 按配置重建跨 world 发现监听：先取消旧监听，再按新的
+// world.watch_worlds 重新订阅（配置热更后热生效，spec §9 / §14.7）。
+func (a *App) applyWatchWorlds(cfg *config.NodeConfig) {
+	a.watchMu.Lock()
+	defer a.watchMu.Unlock()
+
+	if a.watchCancel != nil {
+		a.watchCancel()
+		a.watchCancel = nil
+	}
+	if a.ctx == nil || a.ctx.Err() != nil {
+		return
+	}
+	wctx, cancel := context.WithCancel(a.ctx)
+	started := 0
+	for i := range cfg.Worlds {
+		worlds := cfg.Worlds[i].WatchWorlds
+		if len(worlds) == 0 {
+			continue
+		}
+		if err := a.disc.WatchWorlds(wctx, worlds, func(ev discovery.WorldEvent) {
+			log.Info.Printf("discovery: world %d service %d(%s) added=%v",
+				ev.World, ev.Info.ID, ev.Info.Name, ev.Added)
+		}); err != nil {
+			log.Warn.Printf("app: watch worlds %v: %v", worlds, err)
+			continue
+		}
+		started++
+	}
+	if started > 0 {
+		a.watchCancel = cancel
+	} else {
+		cancel()
+	}
 }
 
 // Extra 返回某服务的额外对象（Spawn 的第二返回值）。
@@ -215,6 +257,12 @@ func (a *App) Stop() {
 	if a.configStop != nil {
 		a.configStop()
 	}
+	a.watchMu.Lock()
+	if a.watchCancel != nil {
+		a.watchCancel()
+		a.watchCancel = nil
+	}
+	a.watchMu.Unlock()
 	if a.sched != nil {
 		a.sched.Stop()
 	}
@@ -248,8 +296,8 @@ func loadComponents(cfg *config.NodeConfig, cont *container.Container) (*etcd.Et
 	var etcdComp *etcd.Etcd
 	for _, name := range cfg.Components {
 		switch name {
-		case "log":
-			// 无组件实例
+		case "log", "config", "broadcast", "metrics", "timer":
+			// 内置组件（app 直接创建/管理），配置中声明即视为已加载，无需独立实例。
 		case "mongo":
 			if err := cont.Add(mongo.New(cfg.Mongo.URI, cfg.Mongo.Database)); err != nil {
 				return nil, fmt.Errorf("app: add mongo: %w", err)
@@ -281,7 +329,9 @@ func loadComponents(cfg *config.NodeConfig, cont *container.Container) (*etcd.Et
 				return nil, fmt.Errorf("app: add etcd: %w", err)
 			}
 		case "gametab":
-			if err := cont.Add(gametab.New(cfg.Gametab.Dir, nil)); err != nil {
+			gt := gametab.New(cfg.Gametab.Dir, nil)
+			gt.SetFSWatch(cfg.Gametab.Watch)
+			if err := cont.Add(gt); err != nil {
 				return nil, fmt.Errorf("app: add gametab: %w", err)
 			}
 		default:

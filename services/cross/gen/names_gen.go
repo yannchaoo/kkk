@@ -2,8 +2,21 @@
 
 package gen
 
+import "fmt"
+
+// expectedServiceName 可读名生成来源的单一来源：services/cross/modules（spec §14.13）。
+const expectedServiceName = "cross"
+
 // routeNames 消息号 -> 可读名（日志/监控用）。
 var routeNames = map[int32]string{
+	7: "cross.group.CreateGroup",
+	8: "cross.group.JoinGroup",
+	9: "cross.group.LeaveGroup",
+	10: "cross.group.GetGroup",
+	11: "cross.match.Enqueue",
+	12: "cross.match.Poll",
+	13: "cross.rank.ReportScore",
+	14: "cross.rank.QueryRank",
 	5: "cross.room.EnterRoom",
 	6: "cross.room.Settle",
 }
@@ -14,4 +27,29 @@ func RouteName(route int32) string {
 		return n
 	}
 	return "unknown"
+}
+
+// ValidateRouteNames 启动校验（spec §14.13）：
+//  1. 运行时服务名必须与生成可读名时的服务名一致；
+//  2. 生成的全部消息号都必须已注册（防止漏注册注册胶水）；
+//  3. 已注册的业务消息号必须能在可读名表查到（未知消息号仅打印告警由调用方决定）。
+func ValidateRouteNames(svcName string, routes []int32) error {
+	if svcName != expectedServiceName {
+		return fmt.Errorf("readable name mismatch: generated for %q, runtime service is %q", expectedServiceName, svcName)
+	}
+	registered := make(map[int32]struct{}, len(routes))
+	for _, r := range routes {
+		registered[r] = struct{}{}
+	}
+	for r, name := range routeNames {
+		if _, ok := registered[r]; !ok {
+			return fmt.Errorf("generated route %d (%s) not registered on service %q", r, name, svcName)
+		}
+	}
+	for _, r := range routes {
+		if _, ok := routeNames[r]; !ok {
+			return fmt.Errorf("route %d registered on service %q has no readable name", r, svcName)
+		}
+	}
+	return nil
 }

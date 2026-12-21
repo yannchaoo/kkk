@@ -79,3 +79,49 @@ worlds:
 		t.Fatal("want zero world id error")
 	}
 }
+
+func TestRequiresComponent(t *testing.T) {
+	ok := `
+process: {grpc_addr: x}
+components: [mongo]
+worlds:
+  - id: 1
+    services:
+      - {id: 1, name: game, requires: [mongo]}
+`
+	if _, err := Load(writeTemp(t, ok)); err != nil {
+		t.Fatalf("want ok with mongo loaded, got %v", err)
+	}
+
+	missing := `
+process: {grpc_addr: x}
+components: []
+worlds:
+  - id: 1
+    services:
+      - {id: 1, name: game, requires: [mongo]}
+`
+	if _, err := Load(writeTemp(t, missing)); err == nil {
+		t.Fatal("want missing component error")
+	}
+
+	unknown := `
+process: {grpc_addr: x}
+components: [bogus]
+`
+	if _, err := Load(writeTemp(t, unknown)); err == nil {
+		t.Fatal("want unknown component error")
+	}
+
+	builtin := `
+process: {grpc_addr: x}
+components: [config, broadcast, metrics, timer, log]
+worlds:
+  - id: 1
+    services:
+      - {id: 1, name: a, requires: [config, broadcast, metrics]}
+`
+	if _, err := Load(writeTemp(t, builtin)); err != nil {
+		t.Fatalf("builtin components should be allowed: %v", err)
+	}
+}

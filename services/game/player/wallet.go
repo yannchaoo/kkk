@@ -42,6 +42,9 @@ func (c *walletComp) GoldOf() int64 { return c.Gold }
 
 // AddGold 加金币：WAL 一致性操作（写流水 → 改内存并落库 → 标 applied）。
 func (m *Manager) AddGold(ctx context.Context, uid uint64, amount int64, opID string) error {
+	if m.InCross(uid) {
+		return ErrInCross
+	}
 	params, err := json.Marshal(amount)
 	if err != nil {
 		return err
@@ -77,6 +80,9 @@ func (m *Manager) Gold(ctx context.Context, uid uint64) (int64, error) {
 // registerWALHandlers 注册各操作类型的幂等重放处理器。
 func (m *Manager) registerWALHandlers() {
 	m.replayer.Register("add_gold", func(ctx context.Context, op wal.Op) error {
+		if m.InCross(op.UID) {
+			return ErrInCross // 冻结中延后修复，解冻后下一轮再重放
+		}
 		var amount int64
 		if err := json.Unmarshal(op.Params, &amount); err != nil {
 			return err

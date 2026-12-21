@@ -5,3 +5,11 @@
 4 game.user.Logout
 5 cross.room.EnterRoom
 6 cross.room.Settle
+7 cross.group.CreateGroup
+8 cross.group.JoinGroup
+9 cross.group.LeaveGroup
+10 cross.group.GetGroup
+11 cross.match.Enqueue
+12 cross.match.Poll
+13 cross.rank.ReportScore
+14 cross.rank.QueryRank

@@ -191,21 +191,45 @@ func (s *Session) SetKicked() {
 
 // SessionManager 会话管理器（每 gate 一个）。
 type SessionManager struct {
-	mu     sync.RWMutex
-	byUID  map[int64]*Session
-	byConn map[network.Conn]*Session
-	gateID uint64
-	ttl    time.Duration
+	mu         sync.RWMutex
+	byUID      map[int64]*Session
+	byConn     map[network.Conn]*Session
+	gateID     uint64
+	ttl        time.Duration
+	recvWindow int // 上行 seq 去重窗口大小（来自配置 replay_buffer，默认 256）
+	sendCap    int // 下行补发缓冲容量（来自配置 replay_buffer，默认 256）
 }
 
 // NewSessionManager 创建会话管理器。ttl 为 offline 会话保留时长。
 func NewSessionManager(gateID uint64, ttl time.Duration) *SessionManager {
 	return &SessionManager{
-		byUID:  make(map[int64]*Session),
-		byConn: make(map[network.Conn]*Session),
-		gateID: gateID,
-		ttl:    ttl,
+		byUID:      make(map[int64]*Session),
+		byConn:     make(map[network.Conn]*Session),
+		gateID:     gateID,
+		ttl:        ttl,
+		recvWindow: defaultRecvWindow,
+		sendCap:    defaultSendCap,
 	}
+}
+
+// SetBuffer 设置上行去重窗口与下行补发缓冲容量（replay_buffer 配置，spec §8.5/§8.6）。
+func (m *SessionManager) SetBuffer(recvWindow, sendCap int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if recvWindow > 0 {
+		m.recvWindow = recvWindow
+	}
+	if sendCap > 0 {
+		m.sendCap = sendCap
+	}
+}
+
+// newSession 按管理器配置创建会话。
+func (m *SessionManager) newSession(uid int64) *Session {
+	s := newSession(uid, m.gateID)
+	s.recvWindow = m.recvWindow
+	s.sendCap = m.sendCap
+	return s
 }
 
 // Login 登录：按 uid 复用已有会话（重连/顶号）或新建。返回 (session, 是否复用)。
@@ -217,7 +241,7 @@ func (m *SessionManager) Login(uid int64, conn network.Conn) (*Session, bool) {
 		m.byConn[conn] = s
 		return s, true
 	}
-	s := newSession(uid, m.gateID)
+	s := m.newSession(uid)
 	s.AttachConn(conn)
 	m.byUID[uid] = s
 	m.byConn[conn] = s

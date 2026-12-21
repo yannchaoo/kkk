@@ -244,13 +244,13 @@ func (d *Discovery) ListWorld(world int64) []discovery.Info {
 	return out
 }
 
-// Instances 返回指定服务名的所有实例。
-func (d *Discovery) Instances(name string) []discovery.Info {
+// Instances 返回指定服务名的实例（world != 0 时仅该 world；world == 0 不限）。
+func (d *Discovery) Instances(name string, world int64) []discovery.Info {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	var out []discovery.Info
 	for _, info := range d.local {
-		if info.Name == name {
+		if info.Name == name && (world == 0 || info.World == world) {
 			out = append(out, info)
 		}
 	}

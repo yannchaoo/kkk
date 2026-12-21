@@ -270,7 +270,9 @@ insts := m.scene.Instances()                    // 当前发现的实例 ID 列�
 
 - 显式寻址：目标来自①响应带回的句柄、②`Instances()` 列举、③匹配/调度下发；框架不做隐式分流。
 - 目标下线：路由表查无此 ID → 立即回调 `ErrInstanceGone`。
-- **受管制阻塞变体 `SyncCall`**：仅限非 dispatch 协程，`petermattis/goid` 检测，dispatch 中调用即 panic。
+- **受管制阻塞变体 `SyncCall`**：仅限非 dispatch 协程，`petermattis/goid` 检测，dispatch 中调用即 panic。已实现：`service.IsDispatchGoroutine()` + `Invoker.SyncCall` / `rpc.Manager.SyncCall`（同步等待，超时返回 `CodeTimeout`）。
+- **慢 IO 范式（附录 C）已实现**：`service.AsyncCall[T]` 把工作放后台协程、完成后经 `SourceCallback` 消息回到 dispatch 协程执行回调；多步流程用 `framework/step` 链（`Then` / `ThenAsync` / `OnFail` / `Run`），异步步骤的续作自动 `PostCallback` 回 dispatch 协程，保证状态修改串行。
+- `Instances` 带 world 过滤参数（`Instances(name, world)`，world=0 表示全部），避免跨 world 同名服务混淆。
 
 ### 5.3 路由分发逻辑
 
@@ -305,7 +307,8 @@ stub.To(service_id).Module.Method(req, cb)
 - 订阅关系各进程本地维护，不全局同步。
 - 消息量 = 进程数（一条广播每进程一份，本地扇出）。
 - 发起方任意；未部署 center 时路由层向所有注册进程 fanout，部署 center 时统一转发。
-- 尽力投递，不保证必达。
+- **center 模式已实现**：`broadcast.center_addr` 配置——空 = 未部署 center，各进程直接 fanout（按 addr 去重，消息量 = 进程数）；等于本进程 `grpc_addr` = 本进程是广播中心；填其他进程地址 = 发布时只发给 center，center 本地 fanout 后统一转发给除来源外的其余进程（不回送来源，避免重复投递）。来源通过 `SrcID → discovery.Addr` 识别。
+- 尽力投递，不保证必达（可靠/有序广播不提供，需要时用 Call/Push 替代，见 §14.4）。
 
 ---
 
@@ -363,9 +366,10 @@ stub.To(service_id).Module.Method(req, cb)
 
 ### 7.4 实体生命周期
 
-- 登录：核心组件并发批量加载（一次 AsyncCall 发多个 find）。
-- 非核心组件（邮件/战报）懒加载。
-- 离线：脏组件刷库 → 实体 LRU 回收；跨服期间实体进入 `in_cross` 冻结态。
+- 登录：核心组件加载走 `player.Manager.Load`（singleflight 合并同一 uid 并发加载，`repo.Load(ctx, uid, coreComponents)` 批量读核心组件）+ `GetLoaded` 对未加载实体返回 `ErrNotLoaded`（不静默重载）。
+- 非核心组件（邮件/战报）懒加载：`entity.LoadComponent(ctx, name)` 首次访问时经 loader 从存储恢复并缓存。
+- 离线/闲置：脏组件刷库后由 `EvictIdle`/`RunEvictor` 驱逐（先落库再移除）。
+- **跨服冻结（`in_cross`）已实现**：`player.EnterCross` 生成已加载组件的只读快照（`CrossSnapshot{uid, components}` JSON）并标记实体冻结；冻结期间 `AddGold` 等写操作、`Flush`、`Unload` 返回 `ErrInCross`，`EvictIdle` 跳过该实体；结算回传后 `ExitCross` 解冻，再由本服唯一写点走 WAL 落库发奖。快照随 `match.Enqueue` 带给跨服，room 只操作快照不写本服库。
 
 ### 7.5 定时调度（内存，非持久化）
 
@@ -375,7 +379,7 @@ stub.To(service_id).Module.Method(req, cb)
   - **周期性**：按固定间隔触发（`Every`），或每日固定时刻触发（`DailyAt(hour, minute)`，即"每日 h 点触发、间隔 24h"，首次为下一个该时刻）。
 - 触发投递回目标服务 mailbox（`rpc.Send`），op 需幂等（调度可能因 GC/负载略有延迟）。
 - **不跨进程重启存活**：进程重启后内存任务失效。需要跨重启的定时业务（每日重置、活动周期）应改为"可重算"——把 `next_at` 持久化到业务数据，进程启动时按当前时间重算下次触发点再重新注册。
-- 全服事件如需严格单次执行，由业务在 world 级选主后注册（框架不内置选主）。
+- 全服事件如需严格单次执行，由业务先用 `components/etcd.RunWithLeader`（campaign + lease 选主）确保 world 内只有一个 leader，再在 leader 上注册/触发（避免每个进程各触发一遍）。
 
 ---
 
@@ -441,10 +445,16 @@ stub.To(service_id).Module.Method(req, cb)
 ## 9. 跨服玩法（框架无跨服概念）
 
 - 跨服 = 普通 world（一组进程 + 一个 etcd 前缀 `/worlds/{worldID}/`），框架只提供两个通用能力：`watch_worlds` 与全局唯一 service_id（已实现：`discovery.WatchWorlds`，watch `/worlds/` 前缀，事件 `WorldEvent{World, Info, Added}`）。
-- 赛季制 = 新赛季开新 world，旧 world 进程停掉、前缀随 lease 消失。
+- 赛季制 = 新赛季开新 world，旧 world 进程停掉、前缀随 lease 消失。`watch_worlds` 变更经 config 热加载后**自动取消旧监听并按新配置重建**（`app.applyWatchWorlds`，无需重启）。
 - **玩家跨服接入 = 本服代理转发（方案 A）**：玩家连接保持在本服 gate，本服 game 代理转发到跨服 room；断线重连逻辑完全复用。
-- 跨服期间：本服生成数据快照（只读副本）随调用带给跨服 room；本服该玩家标记 `in_cross`；结算由跨服 room 回传本服 game 落库发奖（**奖励发放以本服为唯一写点**，走 WAL）。
+- 跨服期间：本服生成数据快照（只读副本）随调用带给跨服 room；本服该玩家标记 `in_cross` 冻结；结算由跨服 room 回传本服 game 落库发奖（**奖励发放以本服为唯一写点**，走 WAL）。
 - 跨服广播复用 §5.6 频道机制（频道名带 world 号段）。
+- **已实现的跨服业务模块（`services/cross/modules`）**：
+  - `room`：跨服房间（进房/结算；房间状态经 `RoomStore` 持久化）；
+  - `match`：匹配队列（`Enqueue` 准入校验：本服快照必填、快照 uid 必须与请求一致、`table_version` 必填且仅同版本可配对；`Poll` 触发配对，按分数差最小配对，返回房间号与成员）；
+  - `group`：跨服编组（创建/加入/离开/查询，容量上限、队长转移、空组自动解散；数据随跨服 world 进程生命周期，赛季 = 新 world）；
+  - `rank`：跨服排行（按赛季上报分数、查询个人排名与 TopN，存储抽象 `RankStore`）。
+- **跨服存储（`services/cross/store`）**：排行用 **Redis ZSET**（`RedisRank`，key `cross:rank:{season}`）或内存；房间状态用 **Redis JSON**（`RedisRoomStore`，key `cross:room:{id}`）或内存；跨进程共享可选 Redis 实例。
 
 ---
 
@@ -453,46 +463,58 @@ stub.To(service_id).Module.Method(req, cb)
 ```yaml
 process:
   name: node-1
+  id: 1000000            # 进程代表 ID（router selfID）
   grpc_addr: 0.0.0.0:9001
 
-components: [config, log, mongo, redis, etcd, broadcast, metrics]
+# 基础设施组件由容器加载；内置组件 config/broadcast/metrics/timer 也可声明（无独立实例）
+components: [log, mongo, redis, etcd, gametab, mysql]
 
 worlds:
   - id: 1                    # 本服 world
-    watch_worlds: [9001]     # world 级：本 world 额外发现哪些 world
+    watch_worlds: [9001]     # world 级：本 world 额外发现哪些 world（热加载后重建监听）
     services:
       - id: 1000001          # service_id：数字、全局唯一
         name: gate
-        listen: { tcp: 0.0.0.0:7001, ws: 0.0.0.0:7002 }
+        listen: { tcp: 0.0.0.0:7001, ws: 0.0.0.0:7002, kcp: 0.0.0.0:7003 }
+        shards: 4
         session_ttl: 120s
         replay_buffer: 256
-      - { id: 1000002, name: game,  mailbox_size: 8096 }
+      - { id: 1000002, name: game,  mailbox_size: 8096, shards: 4, requires: [mongo] }
       - { id: 1000003, name: scene, mailbox_size: 8096 }
 
 etcd:   { endpoints: [127.0.0.1:2379], dial_timeout: 5s }
 mongo:  { uri: mongodb://127.0.0.1:27017, database: game }
-redis:  { addr: 127.0.0.1:6379 }
+redis:  { addr: 127.0.0.1:6379, db: 0 }
+mysql:  { dsn: "game:game@tcp(127.0.0.1:3306)/game?parseTime=true", max_open_conns: 16, max_idle_conns: 8, conn_max_lifetime: 1h }
 gametab:{ dir: data/tables, watch: true, etcd_signal: true }
+metrics:{ addr: 127.0.0.1:9090 }     # 空则不启动 /metrics
+broadcast: { center_addr: "" }        # 空=直接 fanout；中心进程填自己的 grpc_addr；成员填 center 地址
 ```
 
 - 一份代码 + 不同配置 = 不同角色进程（纯 gate / 纯 scene / 跨服 world / 开发 all-in-one）。
-- 配置校验在 Init 阶段：service_id 重复、缺组件（如 game 需 mongo 未加载）fail-fast。
-- `watch_worlds` 放 world 级（语义："这个服玩哪些跨服玩法"）。
+- 配置校验在 Init 阶段 fail-fast：未知组件名、service_id 重复、缺组件（服务 `requires` 声明的组件未在 `components` 中加载，如 game 需 mongo）。
+- `watch_worlds` 放 world 级（语义："这个服玩哪些跨服玩法"）；配置热加载（fsnotify + 防抖 + 原子替换，解析失败保留旧配置）后重建 watch 监听，热生效。
+- 运行时热更接线：`replay_buffer` 控制 gate 上行去重窗口与下行补发缓冲；`gametab.etcd_signal` 为 true 时 gametab 监听 etcd key `/gametab/signal`（收到 Put 触发重载，`SignalReload` 可写入信号）；`metrics.addr` 非空时启动 `/metrics` 端点。
 
 ---
 
 ## 11. 工程结构
 
 ```
-framework/     # 框架层：container/ service/ router/ rpc/ discovery/ network/
-               #          protocol/ session/ broadcast/ step/ task/
-components/    # 基础设施组件：mongo/ redis/ etcd/ metrics/ gametab/ mysql/
-services/      # 业务：gate/ game/modules/ scene/modules/ cross/(room/arena/rank)
-proto/         # internal/（信封） client/（option (msgid) 标注消息号）
-tools/         # rpcgen/ protoc-gen-msgid/ （代码生成工具链）
+framework/     # 框架层：envelope/ service/ router/ rpc/ discovery/ network/
+               #          protocol/ broadcast/ step/ container/ msgid/ token/
+               #          entity/ store/ wal/ timer/ metrics/ config/ app/ log/
+components/    # 基础设施组件：mongo/ redis/ etcd/ mysql/ gametab/
+proto/         # proto 定义：envelope/ bag/ user/ room/ match/ group/ rank
+gen/           # protobuf 生成代码（protogen 产物）
+services/      # 业务：gate/ game/(modules/{bag,user}+player)/
+               #       cross/(modules/{room,match,group,rank} + store/ + gen/)
+tools/         # 代码生成：rpcgen/（api.go → stub/胶水/可读名）、protogen/（proto → pb/grpc）
 data/tables/   # 策划配置 JSON
-cmd/server/main.go
+cmd/           # server/ gate-demo/ cross-demo/ m4-demo/ loadtest/
 etc/           # node.yaml
+doc/           # 设计文档
+spec/          # 技术规格
 ```
 
 ---
@@ -528,7 +550,7 @@ etc/           # node.yaml
 ### 13.1 里程碑
 
 - **M1 框架骨架**：container / service(actor) / router / rpc / discovery，打通进程内 channel 直投 + 跨进程 gRPC 信封收发。
-- **M2 基础设施 + 工具链**：mongo / redis / etcd / gametab（含热更）组件；rpcgen / protoc-gen-msgid 工具链（消息号分配 + stub 生成）。
+- **M2 基础设施 + 工具链**：mongo / redis / etcd / mysql / gametab（含热更）组件；rpcgen（api.go → 消息号/ stub/胶水/可读名，消息号分配在 `msgid.lock`）+ protogen（proto → pb/grpc）工具链。
 - **M3 接入层**：gate 多协议 + 登录鉴权 + 会话绑定 + 断线重连 + 顶号 + 上行去重。
 - **M4 业务层**：game 服务 + 玩家实体 + 逐组件落库 + WAL 流水对账修复。
 - **M5 跨服与广播**：频道广播 + 跨服 world + 一个跨服玩法验证（本服代理转发）。
@@ -546,18 +568,18 @@ etc/           # node.yaml
 
 ---
 
-## 14. 开放问题（待定，源自设计文档 §12）
+## 14. 开放问题（已给出结论与落地实现）
 
-1. 压测验证（2000 玩家模型，M1 后第一个做）。
-2. 跨服 world 数据存储（rank 用 Redis ZSET 还是 Mongo；跨服房间状态是否持久化）。
-3. 跨服匹配准入校验（本服带快照 vs 跨服回查，建议前者）。
-4. 广播可靠性边界（是否需要有序/可靠进程间广播）。
-5. 策划配置大表性能（十万行以上切 protobuf/binary 导出或增量加载）。
-6. MongoDB 运维方案（副本集、备份、慢查询、WAL 归档）。
-7. 跨服编组与运营（编组数据存哪、`watch_worlds` 变更如何不重启生效）。
-8. WAL 修复 job 执行者与并发约束（只针对离线玩家 or 路由进 mailbox 串行）。
-9. 实体加载中/离线被访问的行为（排队/拒绝 or 只读快照直查库）。
-10. `Instances()` 跨 world 同名服务混淆（需 world 过滤参数，默认本 world）。
-11. etcd 双写一致性（`/serviceids/` 与 `/worlds/` 须同一事务）。
-12. lease 10s 与 GC 停顿（续租失败自愈 + 调用方对 `ErrInstanceGone` 有限重试）。
-13. 可读名一致性来源（rpcgen 目录名 vs `AddModule` 运行时名，应单一来源 + 启动校验）。
+1. **压测验证**：已完成。`cmd/loadtest` 单进程 2000 玩家 100% 成功；单分片 QPS 26.5k / P99 101ms，dispatch 4 分片后 QPS ~52k / P99 45ms；另做请求对象池（`sync.Pool`，零值赋值 + 显式 Put），约 +10% QPS / -25% P99。
+2. **跨服 world 数据存储**：排行用 **Redis ZSET**（`services/cross/store.RedisRank`，key `cross:rank:{season}`）；房间状态持久化为 **Redis JSON**（`RedisRoomStore`，key `cross:room:{roomID}`）；两者均提供内存实现（单机/测试），由 `RankModule.SetStore` / `RoomModule.SetStore` 注入。
+3. **跨服匹配准入校验**：采用**本服带只读快照**（方案 A）。`match.Enqueue` 校验：快照必填、快照 `uid` 与请求一致、组件非空；`table_version` 必填且仅同版本内配对（跨服开局版本对齐）。
+4. **广播可靠性边界**：保持**尽力投递**。提供 center 模式（`broadcast.center_addr`）用于大规模频道统一转发；有序/可靠进程间广播不提供，需要可靠语义的场景改用 Call/Push。
+5. **策划配置大表性能**：`gametab.Reload` 改为**增量重载**——按文件名记录的 `mtime+size` 比对，未变化的表复用旧快照字节（不重读磁盘、不重新 JSON 校验）；只重读变化/新增文件（`LastReloadReadFiles()` 可观测）。大表首次加载仍为 JSON 解析，后续热更其他小表不会重读大表（已有 3 万行表测试覆盖）；若单表十万行且频繁自身更新，可再按需扩展二进制格式。
+6. **MongoDB 运维方案**：部署 3 节点副本集（写关注 majority、读关注 local/primary 按业务）；每日 `mongodump` 全量快照 + oplog 增量归档，定期做恢复演练；开启 slow query profiler（阈值 100ms）并对玩家集合/WAL 集合按查询模式建索引、定期 review；WAL 流水 append-only 按天分片并建 TTL 索引归档（冷数据转对象存储）；`mongostore`/`wal.Mongo` 需在真实副本集环境补一次端到端联调。
+7. **跨服编组与运营**：编组数据由跨服 world 的 `group` 模块内存维护，随赛季新开 world/进程重置（生命周期 = 赛季）；`watch_worlds` 变更经 config 热加载后**自动重建 discovery 监听**（`app.applyWatchWorlds`，取消旧 watch → 按新配置订阅），无需重启；开赛/编组清单可放 etcd 配置 key，GM/运营更新配置后触发热加载即可。
+8. **WAL 修复 job 执行者与并发约束**：跨进程单例由 `components/etcd.RunWithLeader`（etcd campaign + lease 选主）保证——只有 leader 运行 `wal.Replayer.Run`；重放本身保持幂等（opID 去重），且经 `player.Manager.Load`/`flush` 在实体串行上下文执行；跨服冻结中实体拒绝重放（`ErrInCross`）延后到解冻后处理。
+9. **实体加载中/离线被访问行为**：并发 `Load` 用 singleflight 合并，后续到达的请求排队等待同一次加载结果（不会重复读库）；对未加载（离线）实体调用 `GetLoaded` 返回 `ErrNotLoaded`，不静默拉起；需要只读查询离线数据时走存储直查（或跨服场景用 `EnterCross` 生成的只读快照）。
+10. **`Instances()` 跨 world 同名服务混淆**：接口改为 `Instances(name string, world int64) []Info`；`world != 0` 只返回该 world，`world == 0` 表示不限 world（内存与 etcd 实现均已支持，测试覆盖）。
+11. **etcd 双写一致性**：已实现——Register 用同一事务 `If CreateRevision(idKey)==0 AND CreateRevision(worldKey)==0 Then Put 两个 key（同一 lease）`；撞号时两边都不写入；Deregister revoke lease + 事务双删兜底。
+12. **lease 10s 与 GC 停顿**：已实现——KeepAlive 通道关闭（lease 失效）时自动重新 Grant + 重新占位自愈；`rpc.Manager.call` 对 `router.ErrInstanceGone` 做有限重试（3 次，每次重新走路由查找）。
+13. **可读名一致性来源**：以 rpcgen 扫描的 `services/{service}/modules/*` 为**唯一来源**；生成的 `Register*` 注册末尾调用 `ValidateRouteNames(s.Name(), s.Routes())` 做启动校验——运行时服务名必须与生成时一致、生成的全部消息号必须已注册、已注册路由必须有可读名，不一致返回错误触发启动失败（`RegisterGame/RegisterCross` 返回 error）。

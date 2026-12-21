@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/kkk/gameserver/framework/broadcast"
@@ -20,6 +21,9 @@ import (
 	"github.com/kkk/gameserver/framework/transport"
 	"github.com/kkk/gameserver/framework/wal"
 	crossgen "github.com/kkk/gameserver/services/cross/gen"
+	groupmod "github.com/kkk/gameserver/services/cross/modules/group"
+	matchmod "github.com/kkk/gameserver/services/cross/modules/match"
+	rankmod "github.com/kkk/gameserver/services/cross/modules/rank"
 	"github.com/kkk/gameserver/services/cross/modules/room"
 	"github.com/kkk/gameserver/services/game/player"
 )
@@ -63,8 +67,16 @@ func main() {
 	_ = rpc.NewManager(routerB)
 	bcB := broadcast.New(routerB)
 
-	roomSvc := service.NewService("room", roomID)
-	crossgen.RegisterCross(roomSvc, room.NewRoomModule())
+	// 服务名需与 rpcgen 生成时一致（services/cross），启动期可读名校验会检查。
+	roomSvc := service.NewService("cross", roomID)
+	if err := crossgen.RegisterCross(roomSvc,
+		groupmod.NewGroupModule(),
+		matchmod.NewMatchModule(),
+		rankmod.NewRankModule(),
+		room.NewRoomModule(),
+	); err != nil {
+		fatal(err)
+	}
 
 	chat := make(chan string, 4)
 	roomSvc.RegisterHandler(routeChatBroadcast, func(c *service.Context) {
@@ -85,10 +97,20 @@ func main() {
 	log.Info.Printf("[demo] world %d discovered services: %d", worldCross, len(crossSvcs))
 
 	// ===== 场景 1：跨进程 Call（本服 → 跨服 room.EnterRoom）=====
+	// 本服实体进入 in_cross 冻结态并生成只读快照（spec §7.4），随调用带给跨服 room。
+	snapshot, err := players.EnterCross(ctx, 1)
+	if err != nil {
+		fatal(err)
+	}
+	if !players.InCross(1) {
+		fatal(fmt.Errorf("player 1 should be in_cross after EnterCross"))
+	}
+	log.Info.Printf("[demo] player 1 entered cross (frozen, snapshot=%d bytes)", len(snapshot))
+
 	crossCli := crossgen.NewCrossClient(mgrA.ForService(gameID))
 	done := make(chan struct{})
 	crossCli.To(roomID).Room().EnterRoom(
-		&room.EnterRoomReq{Uid: 1, Snapshot: []byte("player-snapshot")},
+		&room.EnterRoomReq{Uid: 1, Snapshot: snapshot},
 		func(resp *room.EnterRoomResp, err error) {
 			if err != nil {
 				log.Error.Printf("[demo] enter room: %v", err)
@@ -113,6 +135,11 @@ func main() {
 			settleCh <- resp.Reward
 		})
 	reward := <-settleCh
+	// 冻结期间本服写点被拒绝；结算回传后解冻，再由本服唯一写点发奖落库。
+	if err := players.AddGold(ctx, 1, reward, "cross-reward-1"); err != player.ErrInCross {
+		fatal(fmt.Errorf("AddGold while in_cross should fail with ErrInCross, got %v", err))
+	}
+	players.ExitCross(1)
 	if err := players.AddGold(ctx, 1, reward, "cross-reward-1"); err != nil {
 		fatal(err)
 	}

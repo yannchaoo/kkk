@@ -12,7 +12,7 @@ framework/     # 框架层
   transport/   #   跨进程传输（gRPC：Deliver/Push + protobuf 信封；TCP 实现保留为备选）
   rpc/         #   业务侧异步调用 API（Call/Send + pending 配对 + 超时）
   discovery/   #   服务发现抽象 + 内存实现
-  broadcast/   #   频道广播（本进程 fanout）
+  broadcast/   #   频道广播（本进程 fanout / center 统一转发 / 跨进程）
   container/   #   基础设施组件容器（生命周期 + 依赖注入）
   msgid/       #   消息号中央注册表（msgid.lock 分配 + 查重）
   network/     #   接入层连接抽象 + TCP/WebSocket/KCP 三协议服务
@@ -22,23 +22,27 @@ framework/     # 框架层
   store/       #   组件存储抽象（逐组件分表）+ 内存实现
     mongostore/#     基于 mongo 的 Repository 实现
   wal/         #   操作流水 + 幂等重放 + 对账修复（Memory / Mongo）
-  config/      #   node.yaml 节点配置解析与校验
+  timer/       #   内存定时调度器（At / Every / DailyAt）
+  metrics/     #   prometheus 指标与 /metrics 端点
+  step/        #   顺序异步流程编排（Then / ThenAsync / OnFail）
+  config/      #   node.yaml 节点配置解析、校验与 fsnotify 热加载
   app/         #   配置驱动装配（读配置 → 组件 → 服务 → 路由 → 优雅停机）
-  log/         #   统一日志出口（标准库，后续换 zap）
+  log/         #   统一日志出口（标准库，可选 zap 后端）
 components/    # 基础设施组件
   mongo/       #   主存储（mongo-driver 封装）
   redis/       #   缓存 + 分布式锁（go-redis 封装）
-  etcd/        #   服务发现（etcd 组件 + discovery 实现，lease 保活 + watch）
-  gametab/     #   策划配置表（JSON + fsnotify 热更 + 原子切换）
+  etcd/        #   服务发现（discovery 实现：双写 + 热更发现 + lease 自愈）+ 选主（Campaign/RunWithLeader）
+  mysql/       #   可选关系库组件（database/sql + mysql 驱动，连接池参数可配）
+  gametab/     #   策划配置表（JSON + fsnotify/etcd 信号热更 + 增量重载 + 原子切换）
 tools/         # 工具链
   protogen/    #   proto → .pb.go 生成器（protocompile，无需 protoc/buf）
-  rpcgen/      #   代码生成器（扫 api.go 导出接口 → 消息号 + stub + 注册胶水）
-proto/         # proto 定义（envelope / bag / user / room）
-gen/           # protobuf 生成代码（envelopepb / bagpb / userpb / roompb）
+  rpcgen/      #   代码生成器（扫 api.go 导出接口 → 消息号 + stub + 注册胶水 + 可读名校验）
+proto/         # proto 定义（envelope / bag / user / room / match / group / rank）
+gen/           # protobuf 生成代码（*pb 包）
 services/      # 业务层
   gate/        #   gate 接入服务（连接/会话/token/seq 去重/补发/顶号）
   game/        #   game 服务（modules/bag + modules/user + player 实体 + gen 生成代码）
-  cross/       #   跨服服务（modules/room + gen 生成代码，跨服 = 普通 world）
+  cross/       #   跨服服务（modules/{room,match,group,rank} + store 存储 + gen 生成代码，跨服 = 普通 world）
 cmd/server/    # all-in-one 框架示例（跨服务调用）
 cmd/gate-demo/ # M3 接入层集成 demo（登录→业务→断线重连→顶号）
 cmd/m4-demo/   # M4 业务层 demo（实体加载→落库→WAL→崩溃对账幂等）
@@ -134,5 +138,17 @@ go test ./...
 - **metrics（已完成，spec §4.2）**：`framework/metrics` 基于 prometheus 暴露 `kkk_dispatch_total`、`kkk_handler_duration_seconds`、`kkk_rpc_call_total`、`kkk_rpc_call_duration_seconds`、`kkk_gate_connections`、`kkk_gate_bytes_total`；service/rpc/gate 均已埋点；node.yaml 配 `metrics.addr` 后 app 自动启动 `/metrics`（promhttp 格式）。
 - **WatchWorlds（已完成，spec §9）**：`discovery.WatchWorlds(ctx, worlds, fn)` 监听服务实例变更（跨 world）——`worlds` 为空监听全部、否则按 world 过滤，事件 `WorldEvent{World, Info, Added}`；Memory（订阅者 + Register/Deregister 通知）与 etcd（watch `/worlds/` 前缀，delete 从 key 解析出 world/id）两套实现；app 按 `world.watch_worlds` 自动启动监听。
 - **config 热加载（已完成，spec §4.2）**：`config.Watch(path, onChange)` 用 fsnotify 监听文件所在目录（兼容编辑器"写临时文件再 rename"），100ms 防抖；`Load` 成功才回调原子替换，解析失败保留旧配置并告警、不中断监听；app 启动时 watch，`Stop` 时停止。
+- **广播 center 模式（已完成，spec §5.6）**：`broadcast.center_addr` 配置——空 = 直接 fanout（按 addr 去重）；等于本进程 `grpc_addr` = 本进程是广播中心；填其他进程地址 = 发布先发给 center，由 center 本地 fanout 后统一转发给除来源外的其他进程（不回送来源，避免重复投递；来源由 `SrcID → discovery.Addr` 识别）。三节点（center + 两成员）测试验证每进程恰好收到一次、中心自身发布同样正常。
+- **watch_worlds 热生效（已完成）**：config 热加载成功后 app 调用 `applyWatchWorlds`——取消旧的 watch ctx、按新的 `world.watch_worlds` 重新订阅（`Stop` 时一并取消）；测试验证旧 watch ctx 已取消、新 world 事件可达、旧 world 不再触发。
+- **可读名校验 + 组件依赖 fail-fast（已完成，spec §14.13/§10）**：
+  - rpcgen 生成 `ValidateRouteNames(svcName, routes)` 并在 `RegisterGame/RegisterCross` 末尾调用（返回 error）——运行时服务名必须等于生成时服务名、生成的每个消息号都必须已注册、已注册路由必须有可读名；不匹配启动失败（实际抓出了 cross-demo 服务名写成 `room` 的问题，已改为 `cross`）。`Service.Routes()` 提供已注册消息号快照。
+  - `ServiceConfig.requires` 声明依赖组件；`config.Validate` 启动期校验：未知组件名、service_id 重复、所需组件未在 `components` 中加载均 fail-fast；`config/broadcast/metrics/timer` 为内置组件可声明（无需独立实例）。
+  - `discovery.Instances(name, world)` 增加 world 过滤参数（world=0 表示全部），Memory 与 etcd 实现同步更新。
+- **P2 接线补齐**：`gate` 的 `kkk_gate_bytes_total` 埋点（rx/tx 按成功读写字节数统计）；`replay_buffer` 配置传给 `SessionManager`（上行去重窗口 + 下行补发缓冲容量）；`gametab.etcd_signal` 接线——监听 etcd key `/gametab/signal`，Put 触发防抖重载（`SignalReload` 可发信号），app 在 etcd 组件启动后自动接线；spec §10/§11 配置示例与工程结构已与实现对齐。
+- **in_cross 冻结态（已完成，spec §7.4）**：`entity.Entity` 增加 `inCross` 标记与 `SnapshotAll`；`player.Manager.EnterCross(ctx, uid)` 生成只读快照（`CrossSnapshot{uid, components}` JSON，随调用带给跨服）并冻结实体；冻结期间 `AddGold`/`Flush`/`Unload` 返回 `ErrInCross`、`EvictIdle` 跳过、WAL 重放延后；结算回传后 `ExitCross` 解冻，由本服唯一写点走 WAL 发奖。`cross-demo` 已演示该流程。
+- **异步与阻塞范式（已完成，spec §5.2 / 附录 C）**：`service.AsyncCall[T]` 把慢 IO 放后台协程，完成后经 `SourceCallback` 消息（`Service.PostCallback`）回到 dispatch 协程执行回调；`framework/step` 链（`Then` / `ThenAsync` / `OnFail` / `Run`）编排多步流程，异步步骤的续作自动回 dispatch 协程；`Invoker.SyncCall` / `rpc.Manager.SyncCall` 提供受管制阻塞调用，`service.IsDispatchGoroutine()`（`petermattis/goid` 记录各 dispatch 协程 ID）在 dispatch 协程中调用即 panic，超时返回 `CodeTimeout`。
+- **跨服匹配/编组/排行与存储（已完成，spec §9）**：`proto/{match,group,rank}` 生成 pb，`services/cross/modules/{match,group,rank,room}` 经 rpcgen 生成跨进程 stub（register 签名：group/match/rank/room）：`match` 支持入队准入校验（快照必填且 uid 一致、table_version 必填、同版本才配对）与按分数差最小配对；`group` 编组（容量、队长转移、空组解散）；`rank` 排行（按赛季 TopN + 个人排名）；`services/cross/store` 提供 Redis ZSET 排行（`RedisRank`）与 Redis JSON 房间状态（`RedisRoomStore`）及内存实现（miniredis 测试通过），room 模块支持 `SetStore` 恢复/持久化房间成员。
+- **策划大表增量重载（已完成，spec §14.5）**：`gametab.Reload` 按 `mtime+size` 比对文件，未变化的表复用旧快照字节（不重读磁盘/不重新校验 JSON），只读变化/新增文件；`LastReloadReadFiles()` 可观测（3 万行大表测试：只改小表时读取文件数为 1）。
+- **WAL 选主（已完成，spec §14.8）**：`components/etcd.Campaign` / `RunWithLeader` 基于 etcd campaign + lease 选主——多候选同 key 仅一个当选，退出/失联后自动接任；`RunWithLeader` 保证 WAL 修复循环等后台任务全服只有一个执行者（嵌入式 etcd 测试验证）。
 
-> 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。
+> 说明：mongo 相关实现（mongostore、wal.Mongo）因环境无 mongod，仅完成编译与接口验证，需在真实 mongo 环境补一次端到端联调；MongoDB 运维方案（副本集/备份/慢查询/WAL 归档）见 spec §14.6。Deliver 采用"消息管道"语义（投递+ack，响应反向回传），而非同步等待业务响应——这与框架异步路由模型一致，同时获得 gRPC 的 HTTP/2 多路复用与连接池收益。

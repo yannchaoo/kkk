@@ -21,6 +21,15 @@ import (
 // ErrNotLoaded 实体未加载（离线或尚未加载）。
 var ErrNotLoaded = errors.New("player: entity not loaded")
 
+// ErrInCross 实体处于跨服冻结态，本服禁止写入/落库/驱逐（spec §7.4）。
+var ErrInCross = errors.New("player: entity frozen (in_cross)")
+
+// CrossSnapshot 进入跨服时生成本服的只读数据快照（随调用带给跨服 room）。
+type CrossSnapshot struct {
+	UID        uint64                     `json:"uid"`
+	Components map[string]json.RawMessage `json:"components"`
+}
+
 // coreComponents 登录时加载的核心组件。
 var coreComponents = []string{"wallet"}
 
@@ -116,10 +125,14 @@ func (m *Manager) Flush(ctx context.Context, e *entity.Entity) error {
 	return m.flush(ctx, e)
 }
 
-// Unload 卸载实体并落库脏组件。
+// Unload 卸载实体并落库脏组件。跨服冻结中的实体拒绝卸载。
 func (m *Manager) Unload(ctx context.Context, uid uint64) error {
 	m.mu.Lock()
 	e, ok := m.entities[uid]
+	if ok && e.InCross() {
+		m.mu.Unlock()
+		return ErrInCross
+	}
 	if ok {
 		delete(m.entities, uid)
 	}
@@ -128,6 +141,43 @@ func (m *Manager) Unload(ctx context.Context, uid uint64) error {
 		return nil
 	}
 	return m.flush(ctx, e)
+}
+
+// EnterCross 进入跨服冻结态（spec §7.4）：生成已加载组件的只读快照、标记实体 in_cross，
+// 冻结期间本服禁止落库/驱逐/改金币等写入。返回快照字节（JSON，供跨服 room 使用）。
+func (m *Manager) EnterCross(ctx context.Context, uid uint64) ([]byte, error) {
+	e, err := m.Load(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	data, err := e.SnapshotAll()
+	if err != nil {
+		return nil, err
+	}
+	snap := CrossSnapshot{UID: uid, Components: make(map[string]json.RawMessage, len(data))}
+	for name, raw := range data {
+		snap.Components[name] = json.RawMessage(raw)
+	}
+	out, err := json.Marshal(snap)
+	if err != nil {
+		return nil, err
+	}
+	e.SetInCross(true)
+	m.Touch(uid)
+	return out, nil
+}
+
+// ExitCross 解除跨服冻结（结算回传后由本服解冻，再以唯一写点落库发奖）。
+func (m *Manager) ExitCross(uid uint64) {
+	if e, ok := m.Get(uid); ok {
+		e.SetInCross(false)
+	}
+}
+
+// InCross 返回实体是否处于跨服冻结态。
+func (m *Manager) InCross(uid uint64) bool {
+	e, ok := m.Get(uid)
+	return ok && e.InCross()
 }
 
 // Touch 更新实体活跃时间（在线操作时调用，防止被闲置驱逐）。
@@ -144,7 +194,10 @@ func (m *Manager) EvictIdle(ctx context.Context, threshold time.Duration) int {
 	now := time.Now()
 	m.mu.RLock()
 	var victims []uint64
-	for uid := range m.entities {
+	for uid, e := range m.entities {
+		if e.InCross() { // 跨服冻结中的实体不参与闲置驱逐
+			continue
+		}
 		last, ok := m.lastActive[uid]
 		if !ok || now.Sub(last) > threshold {
 			victims = append(victims, uid)
@@ -206,6 +259,9 @@ func (m *Manager) Replay(ctx context.Context) (int, error) {
 }
 
 func (m *Manager) flush(ctx context.Context, e *entity.Entity) error {
+	if e.InCross() {
+		return ErrInCross
+	}
 	dirty := e.DirtyComponents()
 	if len(dirty) == 0 {
 		return nil
